@@ -64,9 +64,10 @@ decide after a month.
 
 | Check | Result |
 | --- | --- |
-| `deno test supabase/functions supabase/scripts` | see final run below |
-| `deno check` on every function | see final run below |
-| `supabase/tests/run-local.sh` (disposable Postgres 16, all migrations) | see final run below |
+| `deno test supabase/functions supabase/scripts` | 123 passed, 0 failed, 2 opt-in DB tests skipped (baseline 29) |
+| `deno check` on places, directions, maps, geocode, spot, food-catalog, food-art-worker | all pass |
+| `deno check submit-feedback` | fails here and on the base: it imports from deno.land, which this network blocks |
+| `supabase/tests/run-local.sh` (disposable Postgres 16, 9 migrations) | 6 of 6 suites pass |
 | 50 callers racing for 2 Google units (local DB) | 2 calls, 48 × 429 |
 | 24 callers racing for one art claim (local DB) | 1 job, 1 claim, 1 paid unit |
 | iPhone build and tests | **not run** (no Xcode here) |
@@ -79,3 +80,25 @@ decide after a month.
 - Supabase REST latency for the reservation, `EdgeRuntime.waitUntil`, deployed JWT settings.
 - OpenAI usage field names against a live GPT Image 2.5 Flare reply.
 - Physical-device location, heading and TestFlight behaviour.
+
+## Deployment steps (each needs your go-ahead)
+
+1. Apply the four new migrations (`20261213030000` to `20261213060000`) to the Supabase project.
+   They are forward-only and leave every paid limit at zero and every new feature off.
+2. Set secrets: `ROUTE_TOKEN_SECRET` (new, at least 32 characters). The art secrets from PR #7
+   (`FOOD_HASH_SECRET`, `FOOD_WORKER_SECRET`, `OPENAI_API_KEY`, model names) only when you start
+   an art trial.
+3. Deploy `places-proxy`, `directions-proxy`, `maps-proxy`, `geocode-proxy`, `food-catalog`,
+   `food-art-worker` and the new `spot-proxy`. Confirm `verify_jwt = false` on each in the
+   dashboard. Old app builds keep working throughout.
+4. Watch the daily meter for a week (`google_usage_daily`, SQL in `supabase/GOOGLE_BUDGET.md`).
+5. Set enforced ceilings, then switch on `route_preview` (map tile), `spot_find` and
+   `spot_details`. Until then the new app shows estimates and a Google Maps link.
+6. Build on a Mac, run the tests, TestFlight, then bump the version and add a `CHANGELOG.md`
+   entry before App Store submission.
+7. Publish the privacy page (`privacy-policy/index.html` is the draft; the live copy is in the
+   separate `bec-privacy` repo).
+
+Rollback: turn a feature's operation off (the phone falls back to estimate and link), or
+redeploy one function. Never drop the counter tables. See `supabase/GOOGLE_BUDGET.md` and
+`supabase/FOOD_ART.md`.
