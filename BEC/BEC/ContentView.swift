@@ -528,7 +528,8 @@ struct CategoryPageView: View {
         ZStack(alignment: .bottom) {
             accentColor.ignoresSafeArea()
 
-            if model.phase == .loading {
+            // A page that has not caught up with a new origin shows nothing from the old one.
+            if model.phase == .loading || model.origin?.generation != origin.generation {
                 loadingView
                     .padding(.bottom, peekH)
                 skeletonDrawer
@@ -551,7 +552,8 @@ struct CategoryPageView: View {
                     preview: model.preview,
                     isSaved: savedSpots.contains(placeID: closest.id),
                     onToggleSave: { savedSpots.toggle(placeID: closest.id, food: category) },
-                    onSelectPlace: { model.select($0) },
+                    // Close in the same update as the pick, so no tile task starts for it.
+                    onSelectPlace: { drawerOpen = false; model.select($0) },
                     actions: closingDrawer(actions)
                 )
                 .id("\(category.id)-\(closest.id)")
