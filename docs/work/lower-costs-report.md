@@ -13,7 +13,7 @@ pay-as-you-go USD rates as recorded in `docs/lower-costs/economics.md` and `art.
 Columns are outbound Google calls: food search / walking route / Static Maps tile.
 "Before" is read from the shipped code (`88cfd9d`): every search also fetched a route, and the
 hidden map inside the closed drawer fetched its own route plus a tile. "After" is the
-`FoodPageModelTests` acceptance matrix (written, **not yet run**: no Xcode in this container).
+`FoodPageModelTests` acceptance matrix, passing on an iPhone 16 simulator.
 
 | Interaction | Before | After |
 | --- | --- | --- |
@@ -70,12 +70,12 @@ decide after a month.
 | `supabase/tests/run-local.sh` (disposable Postgres 16, 9 migrations) | 6 of 6 suites pass |
 | 50 callers racing for 2 Google units (local DB) | 2 calls, 48 × 429 |
 | 24 callers racing for one art claim (local DB) | 1 job, 1 claim, 1 paid unit |
-| iPhone build and tests | **not run** (no Xcode here). An independent read-through found no compile errors and fixed 4 logic bugs; its confidence the target builds is about 85% |
+| iPhone build (Xcode, iPhone 16 simulator, iOS 26.5) | builds; one test-only fix (`BEC.Category`) |
+| BEC scheme tests | 43 of 43 pass, including the East River test and all 13 request-count tests |
 
 ## Not verified
 
-- The iPhone code has never been compiled. It was written and reviewed by reading only.
-- No screenshots: they need a simulator.
+- Screenshots (`docs/work/mocks/lower-costs/`) show the live, currently deployed backend, not this branch's server code.
 - Which SKU Google actually bills for each field mask (including `places.attributions`).
 - Supabase REST latency for the reservation, `EdgeRuntime.waitUntil`, deployed JWT settings.
 - OpenAI usage field names against a live GPT Image 2.5 Flare reply.
@@ -105,7 +105,7 @@ redeploy one function. Never drop the counter tables. See `supabase/GOOGLE_BUDGE
 
 ## Visual changes waiting for your approval
 
-Built but not yet seen on a screen. Screenshots need the Mac build.
+Screenshots: `docs/work/mocks/lower-costs/01`–`05` (393×852, simulated Times Square).
 
 - The caption under the big number reads `MIN WALK · ROUGHLY` while the time is a straight-line
   estimate.
