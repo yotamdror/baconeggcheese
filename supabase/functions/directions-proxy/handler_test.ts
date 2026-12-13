@@ -8,6 +8,8 @@ import {
 import {
   captureConsole,
   hang,
+  METER_KEYS,
+  meterSpy,
   post,
   recorder,
   SECRET_BODY,
@@ -57,12 +59,14 @@ function handler(
   options: { googleKey?: string; timeoutMs?: number } = {},
 ) {
   const { fetcher, calls } = recorder(respond);
+  const { meter, events, summary } = meterSpy();
   const handle = createDirectionsHandler({
     googleKey: "test-google-key",
     fetcher,
+    meter,
     ...options,
   });
-  return { handle, calls };
+  return { handle, calls, events, summary };
 }
 
 Deno.test("a step straight up an avenue reads as blocks uptown", () => {
@@ -299,3 +303,36 @@ function legacyBlockDescription(steps: Array<{
   if (parts.length === 0) return "right here";
   return parts.join("\n");
 }
+
+Deno.test("meters one Directions attempt and its outcome per request", async () => {
+  const ok = handler(() => Response.json(route([step(29, 400)])));
+  await ok.handle(post(body));
+  await ok.handle(post(body, { "x-bec-client": "2" }));
+  await ok.handle(post({ ...body, originLat: 99 }));
+  assert.deepEqual(ok.summary(), [
+    "directions directions_legacy legacy attempt",
+    "directions directions_legacy legacy success",
+    "directions directions_legacy v2 attempt",
+    "directions directions_legacy v2 success",
+  ]);
+  assert.equal(ok.events[1].status_class, "2xx");
+  const none = handler(() => Response.json({ status: "ZERO_RESULTS" }));
+  await none.handle(post(body));
+  assert.deepEqual(none.summary().slice(1), [
+    "directions directions_legacy legacy empty",
+  ]);
+  const slow = handler(hang, { timeoutMs: 10 });
+  await slow.handle(post(body));
+  assert.deepEqual(slow.events[1], {
+    sku: "directions",
+    operation: "directions_legacy",
+    client: "legacy",
+    outcome: "failure",
+    status_class: "timeout",
+    latency: "lt250",
+  });
+  for (const e of [...ok.events, ...none.events, ...slow.events]) {
+    assert.deepEqual(Object.keys(e).sort(), METER_KEYS);
+    assert(!JSON.stringify(e).match(/\d{2}\.\d/), "no coordinates");
+  }
+});

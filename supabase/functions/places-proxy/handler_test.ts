@@ -2,6 +2,7 @@
 // The handler injects both network boundaries, so tests need no env or network permissions.
 import assert from "node:assert/strict";
 import { createPlacesHandler } from "./handler.ts";
+import { isGoogle, meterSpy } from "../_shared/testing.ts";
 
 const center = { latitude: 40.75, longitude: -73.98 };
 const nearby = {
@@ -18,7 +19,9 @@ function fixture(response: unknown, status = 200) {
     headers: Headers;
     body: Record<string, unknown>;
   }[] = [];
+  const { meter, summary } = meterSpy();
   const handle = createPlacesHandler({
+    meter,
     googleKey: "test-google",
     supabaseUrl: "https://example.invalid",
     anonKey: "test-anon",
@@ -45,11 +48,12 @@ function fixture(response: unknown, status = 200) {
   function request(
     category: unknown,
     coordinates: Record<string, unknown> = center,
+    headers: Record<string, string> = {},
   ) {
     return handle(
       new Request("https://test.invalid", {
         method: "POST",
-        headers: { "x-forwarded-for": ip },
+        headers: { "x-forwarded-for": ip, ...headers },
         body: JSON.stringify({
           ...coordinates,
           category,
@@ -59,7 +63,7 @@ function fixture(response: unknown, status = 200) {
       }),
     );
   }
-  return { request, calls, lookups };
+  return { request, calls, lookups, summary };
 }
 
 Deno.test("registered ID uses the catalog query and only returns confirmed open places within 1200 m", async () => {
@@ -219,4 +223,22 @@ Deno.test("limit requests before catalog lookup and Google search", async () => 
   assert.equal((await request("chopped-cheese")).status, 429);
   assert.equal(lookups.length, 20);
   assert.equal(calls.length, 20);
+});
+
+Deno.test("meters each Google search by billed SKU, never the analytics write", async () => {
+  const { request, calls, summary } = fixture({ places: [nearby] });
+  await request("bec");
+  await request("pizza", center, { "x-bec-client": "2" });
+  await request("chopped-cheese");
+  await request("Sushi");
+  assert.deepEqual(summary(), [
+    "places_text_enterprise_atmosphere food_search legacy attempt",
+    "places_text_enterprise_atmosphere food_search legacy success",
+    "places_nearby_enterprise_atmosphere food_search v2 attempt",
+    "places_nearby_enterprise_atmosphere food_search v2 success",
+    "places_text_enterprise food_search legacy attempt",
+    "places_text_enterprise food_search legacy success",
+  ]);
+  assert.equal(calls.filter(isGoogle).length, 3);
+  assert.equal(calls.length, 5); // Plus two usage_events writes.
 });

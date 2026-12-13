@@ -9,6 +9,7 @@ import {
   readJson,
   startGoogle,
 } from "../_shared/google.ts";
+import { placesSku } from "../_shared/googleMeter.ts";
 
 // lookupFood reads a server-approved canonical key. The caller cannot supply
 // a Google query or use an unregistered food to trigger a paid search.
@@ -219,16 +220,17 @@ export function createPlacesHandler(deps: Dependencies) {
       const search = category === "pizza"
         ? nearbyPizza(center)
         : textSearch(query, center, custom);
+      const mask = custom ? FIELD_MASK : FIELD_MASK + ",places.reviews";
       const results = await google.call({
+        sku: placesSku(search.endpoint, mask),
+        operation: "food_search",
         url: `${PLACES_BASE}/places:${search.endpoint}`,
         init: {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "X-Goog-Api-Key": deps.googleKey,
-            "X-Goog-FieldMask": custom
-              ? FIELD_MASK
-              : FIELD_MASK + ",places.reviews",
+            "X-Goog-FieldMask": mask,
           },
           body: JSON.stringify({
             ...search.params,
@@ -271,7 +273,7 @@ export function createPlacesHandler(deps: Dependencies) {
 
 function nearbyPizza(center: Coordinates) {
   return {
-    endpoint: "searchNearby",
+    endpoint: "searchNearby" as const,
     params: {
       includedTypes: ["pizza_restaurant"],
       locationRestriction: { circle: { center, radius: RADIUS_METERS } },
@@ -281,7 +283,7 @@ function nearbyPizza(center: Coordinates) {
 
 function textSearch(query: string, center: Coordinates, custom: boolean) {
   return {
-    endpoint: "searchText",
+    endpoint: "searchText" as const,
     params: {
       textQuery: query,
       locationBias: { circle: { center, radius: RADIUS_METERS } },

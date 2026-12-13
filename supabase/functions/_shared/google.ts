@@ -1,6 +1,19 @@
 // Shared plumbing for the Google-backed proxies (places, directions, maps,
 // geocode). Never log request bodies, provider URLs (they carry the key),
 // provider bodies or raw errors: all of them can hold coordinates or secrets.
+import { createService } from "./foodCatalog.ts";
+import {
+  background,
+  clientBucket,
+  errorClass,
+  latencyBucket,
+  type MeterEvent,
+  type MeterSink,
+  meterSink,
+  type Operation,
+  type Sku,
+  statusClass,
+} from "./googleMeter.ts";
 
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -26,6 +39,34 @@ export interface GoogleDeps {
   // Provider transport and clock (epoch ms), injected by tests.
   fetcher?: Fetcher;
   clock?: () => number;
+  // Aggregate counts, written after the response. Optional.
+  meter?: MeterSink;
+}
+
+// Service-role access for the counters. index.ts passes env values in.
+// Missing configuration leaves the proxies working without counts.
+export function googleBackend(
+  supabaseUrl: string,
+  serviceKey: string,
+): Pick<GoogleDeps, "meter"> {
+  try {
+    const db = createService(
+      supabaseUrl,
+      serviceKey,
+      (input, init) =>
+        fetch(input, {
+          ...init,
+          signal: AbortSignal.any([
+            ...(init?.signal ? [init.signal] : []),
+            AbortSignal.timeout(2000),
+          ]),
+        }),
+    );
+    return { meter: meterSink(db) };
+  } catch {
+    console.warn("Google usage counts disabled: no service configuration");
+    return {};
+  }
 }
 
 export function jsonError(
@@ -94,6 +135,8 @@ export async function readJson(
 }
 
 export interface CallSpec {
+  sku: Sku;
+  operation: Operation;
   url: string;
   init?: RequestInit;
   timeoutMs: number;
@@ -105,11 +148,23 @@ export type Reader<T> = (
 ) => Promise<{ outcome: "success" | "empty"; value: T }>;
 
 // One phone request. Every outbound Google call goes through `call`, which
-// applies a timeout, refuses redirects and never retries.
-export function startGoogle(deps: GoogleDeps, _req: Request) {
+// applies a timeout, refuses redirects, never retries and counts an attempt
+// plus its outcome. `flush` hands the counts to the meter in the background.
+export function startGoogle(deps: GoogleDeps, req: Request) {
   const fetcher = deps.fetcher ?? fetch;
+  const clock = deps.clock ?? Date.now;
+  const client = clientBucket(req);
+  const events: MeterEvent[] = [];
   return {
     async call<T>(spec: CallSpec, read: Reader<T>): Promise<T> {
+      const labels = { sku: spec.sku, operation: spec.operation, client };
+      events.push({
+        ...labels,
+        outcome: "attempt",
+        status_class: "none",
+        latency: "none",
+      });
+      const started = clock();
       let res: Response | undefined;
       try {
         res = await fetcher(spec.url, {
@@ -117,12 +172,31 @@ export function startGoogle(deps: GoogleDeps, _req: Request) {
           signal: AbortSignal.timeout(spec.timeoutMs),
           redirect: "error",
         });
-        return (await read(res)).value;
+        const { outcome, value } = await read(res);
+        events.push({
+          ...labels,
+          outcome,
+          status_class: statusClass(res.status),
+          latency: latencyBucket(clock() - started),
+        });
+        return value;
       } catch (error) {
+        events.push({
+          ...labels,
+          outcome: "failure",
+          status_class: res ? statusClass(res.status) : errorClass(error),
+          latency: latencyBucket(clock() - started),
+        });
         await res?.body?.cancel().catch(() => {});
         throw error;
       }
     },
-    flush() {},
+    flush() {
+      const meter = deps.meter;
+      if (meter && events.length) {
+        const batch = events.splice(0);
+        background(() => meter(batch));
+      }
+    },
   };
 }

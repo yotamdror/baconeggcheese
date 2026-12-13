@@ -4,6 +4,7 @@ import { createGeocodeHandler } from "./handler.ts";
 import {
   captureConsole,
   hang,
+  meterSpy,
   post,
   recorder,
   SECRET_BODY,
@@ -22,12 +23,14 @@ function handler(
   options: { googleKey?: string; timeoutMs?: number } = {},
 ) {
   const { fetcher, calls } = recorder(respond);
+  const { meter, summary } = meterSpy();
   const handle = createGeocodeHandler({
     googleKey: "test-google-key",
     fetcher,
+    meter,
     ...options,
   });
-  return { handle, calls };
+  return { handle, calls, summary };
 }
 
 Deno.test("one Text Search with the exact mask and the legacy body", async () => {
@@ -133,4 +136,18 @@ Deno.test("upstream status is checked before decoding and never logged", async (
       assert(!text.includes(secret));
     }
   }
+});
+
+Deno.test("meters manual lookups as Text Search Pro; blank input is free", async () => {
+  const ok = handler(() => Response.json({ places: [place] }));
+  await ok.handle(post({ query: "flatiron" }));
+  await ok.handle(post({ query: " " }));
+  const empty = handler(() => Response.json({}));
+  await empty.handle(post({ query: "nowhere" }));
+  assert.deepEqual([...ok.summary(), ...empty.summary()], [
+    "places_text_pro geocode legacy attempt",
+    "places_text_pro geocode legacy success",
+    "places_text_pro geocode legacy attempt",
+    "places_text_pro geocode legacy empty",
+  ]);
 });

@@ -87,3 +87,25 @@ export const SECRETS = [
   "SECRETPOLYLINE",
   "test-google-key",
 ];
+
+// Collects meter batches synchronously so tests can assert exact labels.
+export function meterSpy() {
+  const events: Record<string, string>[] = [];
+  const meter = (batch: object[]) => {
+    events.push(...batch as Record<string, string>[]);
+    return Promise.resolve();
+  };
+  // [sku, operation, client, outcome] per event, for compact assertions.
+  const summary = () =>
+    events.map((e) => [e.sku, e.operation, e.client, e.outcome].join(" "));
+  return { meter, events, summary };
+}
+
+export const METER_KEYS = [
+  "client",
+  "latency",
+  "operation",
+  "outcome",
+  "sku",
+  "status_class",
+];

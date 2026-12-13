@@ -97,6 +97,8 @@ export function createDirectionsHandler(
     const google = startGoogle(deps, req);
     try {
       const result = await google.call({
+        sku: "directions",
+        operation: "directions_legacy",
         url: directionsUrl(endpoints, deps.googleKey),
         timeoutMs: deps.timeoutMs ?? 8000,
       }, readLegacyRoute);

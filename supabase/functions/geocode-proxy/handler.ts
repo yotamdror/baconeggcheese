@@ -9,6 +9,7 @@ import {
   readJson,
   startGoogle,
 } from "../_shared/google.ts";
+import { placesSku } from "../_shared/googleMeter.ts";
 
 const SEARCH_TEXT_URL = "https://places.googleapis.com/v1/places:searchText";
 const FAILED = "Internal server error";
@@ -24,6 +25,7 @@ export const GEOCODE_FIELD_MASK = [
   "places.formattedAddress",
   "places.location",
 ].join(",");
+const GEOCODE_SKU = placesSku("searchText", GEOCODE_FIELD_MASK);
 
 interface Result {
   name: string;
@@ -73,6 +75,8 @@ export function createGeocodeHandler(
     const google = startGoogle(deps, req);
     try {
       const results = await google.call({
+        sku: GEOCODE_SKU,
+        operation: "geocode",
         url: SEARCH_TEXT_URL,
         init: {
           method: "POST",

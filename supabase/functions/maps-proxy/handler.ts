@@ -114,6 +114,8 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
       let polyline = "";
       try {
         polyline = await google.call({
+          sku: "directions",
+          operation: "maps_legacy",
           url: directionsUrl(request, deps.googleKey),
           timeoutMs,
         }, readPolyline);
@@ -121,6 +123,8 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
         // No route: fall back to a marker-only map.
       }
       const image = await google.call({
+        sku: "static_maps",
+        operation: "maps_legacy",
         url: staticMapUrl(request, polyline, deps.googleKey),
         timeoutMs,
       }, readImage);

@@ -4,6 +4,7 @@ import { createMapsHandler } from "./handler.ts";
 import {
   captureConsole,
   hang,
+  meterSpy,
   post,
   recorder,
   SECRET_BODY,
@@ -36,12 +37,14 @@ function handler(
   const { fetcher, calls } = recorder((url, init) =>
     isDirections(url) ? directions(url, init) : tile(url, init)
   );
+  const { meter, summary } = meterSpy();
   const handle = createMapsHandler({
     googleKey: "test-google-key",
     fetcher,
+    meter,
     ...options,
   });
-  return { handle, calls };
+  return { handle, calls, summary };
 }
 
 Deno.test("legacy map: one route for the polyline, then one Static Maps tile", async () => {
@@ -149,4 +152,26 @@ Deno.test("invalid input and a missing key never reach Google", async () => {
   const keyless = handler(() => Response.json(ROUTE), png, { googleKey: "" });
   assert.equal((await keyless.handle(post(body))).status, 503);
   assert.equal(calls.length + keyless.calls.length, 0);
+});
+
+Deno.test("meters the legacy route and tile as two separate SKUs", async () => {
+  const ok = handler(() => Response.json(ROUTE));
+  await ok.handle(post(body));
+  assert.deepEqual(ok.summary(), [
+    "directions maps_legacy legacy attempt",
+    "directions maps_legacy legacy success",
+    "static_maps maps_legacy legacy attempt",
+    "static_maps maps_legacy legacy success",
+  ]);
+  const noRoute = handler(() => new Response("x", { status: 500 }));
+  await noRoute.handle(post(body, { "x-bec-client": "2" }));
+  assert.deepEqual(noRoute.summary(), [
+    "directions maps_legacy v2 attempt",
+    "directions maps_legacy v2 failure",
+    "static_maps maps_legacy v2 attempt",
+    "static_maps maps_legacy v2 success",
+  ]);
+  const invalid = handler(() => Response.json(ROUTE));
+  await invalid.handle(post({ ...body, colorHex: "nope" }));
+  assert.deepEqual(invalid.summary(), []);
 });
