@@ -1,5 +1,6 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
+  attributionsOf,
   type GoogleDeps,
   jsonError,
   jsonOk,
@@ -28,45 +29,30 @@ interface Coordinates {
 interface GooglePlace {
   id?: string;
   displayName?: { text?: string };
+  formattedAddress?: string;
   location?: Coordinates;
   currentOpeningHours?: Record<string, unknown>;
   regularOpeningHours?: Record<string, unknown>;
-  reviews?: unknown;
+  attributions?: unknown;
 }
 
 const PLACES_BASE = "https://places.googleapis.com/v1";
 const RADIUS_METERS = 1200; // ~15 min walk at 80 m/min
 
-const FIELD_MASK = [
+// One mask for every path. Hours alone keep the Enterprise SKU; reviews
+// (Enterprise + Atmosphere), rating, price and Maps URI are never shown.
+// attributions is in the IDs-only tier and does not raise the SKU.
+export const FIELD_MASK = [
   "places.id",
   "places.displayName",
   "places.formattedAddress",
   "places.location",
-  "places.rating",
   "places.currentOpeningHours.openNow",
   "places.currentOpeningHours.periods",
   "places.regularOpeningHours.openNow",
   "places.regularOpeningHours.periods",
-  "places.priceLevel",
-  "places.googleMapsUri",
+  "places.attributions",
 ].join(",");
-
-const REVIEW_KEYWORDS: Record<string, string[]> = {
-  bagel: ["bagel"],
-  pizza: ["pizza"],
-};
-
-function reviewIsRelevant(text: string, category: string): boolean {
-  const lower = text.toLowerCase();
-  if (category === "bec") {
-    return lower.includes("egg") && lower.includes("cheese");
-  }
-  return (REVIEW_KEYWORDS[category] ?? []).some((k) => lower.includes(k));
-}
-
-function wordCount(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
-}
 
 // Returns "closes 11pm" or "opens 7am" using NYC local time and the place's period data.
 function computeHoursLabel(
@@ -220,9 +206,8 @@ export function createPlacesHandler(deps: Dependencies) {
       const search = category === "pizza"
         ? nearbyPizza(center)
         : textSearch(query, center, custom);
-      const mask = custom ? FIELD_MASK : FIELD_MASK + ",places.reviews";
       const results = await google.call({
-        sku: placesSku(search.endpoint, mask),
+        sku: placesSku(search.endpoint, FIELD_MASK),
         operation: "food_search",
         url: `${PLACES_BASE}/places:${search.endpoint}`,
         init: {
@@ -230,7 +215,7 @@ export function createPlacesHandler(deps: Dependencies) {
           headers: {
             "Content-Type": "application/json",
             "X-Goog-Api-Key": deps.googleKey,
-            "X-Goog-FieldMask": mask,
+            "X-Goog-FieldMask": FIELD_MASK,
           },
           body: JSON.stringify({
             ...search.params,
@@ -246,15 +231,22 @@ export function createPlacesHandler(deps: Dependencies) {
       const places = results
         .filter((place) => !custom || usableMatch(place, center))
         .map((place) => {
-          const reviews = custom ? [] : pickAllReviews(place.reviews, category);
           const hours = custom && place.currentOpeningHours?.openNow == null
             ? place.regularOpeningHours
             : place.currentOpeningHours ?? place.regularOpeningHours;
+          // Explicit fields only. Shipped apps decode both review keys as
+          // optional; they stay empty.
           return {
-            ...place,
+            id: place.id,
+            displayName: place.displayName,
+            formattedAddress: place.formattedAddress,
+            location: place.location,
+            currentOpeningHours: place.currentOpeningHours,
+            regularOpeningHours: place.regularOpeningHours,
+            attributions: attributionsOf(place.attributions),
             hoursLabel: computeHoursLabel(hours, now),
-            highlightedReview: reviews[0] ?? null,
-            reviews,
+            highlightedReview: null,
+            reviews: [],
           };
         });
 
@@ -298,24 +290,6 @@ const readPlaces: Reader<GooglePlace[]> = async (res) => {
   if (!Array.isArray(places)) throw new Error("Invalid Places API response");
   return { outcome: places.length ? "success" : "empty", value: places };
 };
-
-function pickAllReviews(
-  reviews: unknown,
-  category: string,
-  max = 5,
-): Array<{ text: string; author: string }> {
-  if (!Array.isArray(reviews)) return [];
-  return reviews
-    .filter((r) => {
-      const text: string = r?.text?.text ?? "";
-      return reviewIsRelevant(text, category) && wordCount(text) <= 60;
-    })
-    .slice(0, max)
-    .map((r) => ({
-      text: r?.text?.text ?? "",
-      author: r?.authorAttribution?.displayName ?? "",
-    }));
-}
 
 async function logUsageEvent(
   deps: Dependencies,

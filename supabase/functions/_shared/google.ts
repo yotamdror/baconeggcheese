@@ -97,6 +97,22 @@ export const preflight = () => new Response("ok", { headers: CORS_HEADERS });
 export const rateLimited = (error = "Too many requests") =>
   jsonError(error, 429, "rate_limited", { "Retry-After": "60" });
 
+// Google requires showing these credits with its data. Forward only the
+// two documented strings.
+export function attributionsOf(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((a) =>
+    typeof a?.provider === "string"
+      ? [{
+        provider: a.provider as string,
+        ...(typeof a.providerUri === "string"
+          ? { providerUri: a.providerUri as string }
+          : {}),
+      }]
+      : []
+  );
+}
+
 export function validLatLng(lat: unknown, lng: unknown): boolean {
   return typeof lat === "number" && typeof lng === "number" &&
     Number.isFinite(lat) && Number.isFinite(lng) &&

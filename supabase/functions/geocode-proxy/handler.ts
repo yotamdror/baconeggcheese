@@ -1,5 +1,6 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
+  attributionsOf,
   type GoogleDeps,
   jsonError,
   jsonOk,
@@ -24,6 +25,7 @@ export const GEOCODE_FIELD_MASK = [
   "places.displayName",
   "places.formattedAddress",
   "places.location",
+  "places.attributions",
 ].join(",");
 const GEOCODE_SKU = placesSku("searchText", GEOCODE_FIELD_MASK);
 
@@ -32,6 +34,8 @@ interface Result {
   address: string;
   latitude: number;
   longitude: number;
+  placeId?: string;
+  attributions: { provider: string; providerUri?: string }[];
 }
 
 const readResults: Reader<Result[]> = async (res) => {
@@ -49,6 +53,11 @@ const readResults: Reader<Result[]> = async (res) => {
       address: place.formattedAddress ?? "",
       latitude: location.latitude,
       longitude: location.longitude,
+      // Additive for new apps. Old decoders ignore unknown keys.
+      ...(typeof place.id === "string" && place.id
+        ? { placeId: place.id }
+        : {}),
+      attributions: attributionsOf(place.attributions),
     }];
   });
   return { outcome: results.length ? "success" : "empty", value: results };

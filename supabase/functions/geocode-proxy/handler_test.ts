@@ -16,6 +16,7 @@ const place = {
   displayName: { text: "Flatiron Building" },
   formattedAddress: "175 5th Ave, New York, NY 10010, USA",
   location: { latitude: 40.7411, longitude: -73.9897 },
+  attributions: [{ provider: "Example", providerUri: "https://e.example" }],
 };
 
 function handler(
@@ -33,7 +34,7 @@ function handler(
   return { handle, calls, summary };
 }
 
-Deno.test("one Text Search with the exact mask and the legacy body", async () => {
+Deno.test("one Text Search with the exact mask; legacy body plus placeId and attributions", async () => {
   const { handle, calls } = handler(() =>
     Response.json({
       places: [
@@ -53,8 +54,19 @@ Deno.test("one Text Search with the exact mask and the legacy body", async () =>
         address: "175 5th Ave, New York, NY 10010, USA",
         latitude: 40.7411,
         longitude: -73.9897,
+        placeId: "ChIJ-flatiron",
+        attributions: [{
+          provider: "Example",
+          providerUri: "https://e.example",
+        }],
       },
-      { name: "", address: "", latitude: 40.7, longitude: -73.9 },
+      {
+        name: "",
+        address: "",
+        latitude: 40.7,
+        longitude: -73.9,
+        attributions: [],
+      },
     ],
   });
   assert.equal(calls.length, 1);
@@ -63,7 +75,8 @@ Deno.test("one Text Search with the exact mask and the legacy body", async () =>
   assert.equal(call.headers.get("X-Goog-Api-Key"), "test-google-key");
   assert.equal(
     call.headers.get("X-Goog-FieldMask"),
-    "places.id,places.displayName,places.formattedAddress,places.location",
+    "places.id,places.displayName,places.formattedAddress,places.location," +
+      "places.attributions",
   );
   assert.deepEqual(call.body, {
     textQuery: "flatiron",
@@ -150,4 +163,15 @@ Deno.test("meters manual lookups as Text Search Pro; blank input is free", async
     "places_text_pro geocode legacy attempt",
     "places_text_pro geocode legacy empty",
   ]);
+});
+
+Deno.test("legacy decoders still read every result", async () => {
+  const { handle } = handler(() => Response.json({ places: [place] }));
+  const { results } = await (await handle(post({ query: "flatiron" }))).json();
+  // GeocodeResult in BEC/BEC/GeocodeService.swift (shipped builds).
+  const [r] = results;
+  assert.equal(typeof r.name, "string");
+  assert.equal(typeof r.address, "string");
+  assert.equal(typeof r.latitude, "number");
+  assert.equal(typeof r.longitude, "number");
 });
