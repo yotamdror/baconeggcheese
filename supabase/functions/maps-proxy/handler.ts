@@ -13,11 +13,22 @@ import {
   validLatLng,
 } from "../_shared/google.ts";
 import { directionsUrl, readDirections } from "../directions-proxy/handler.ts";
+import {
+  MAX_ROUTE_TOKEN_LENGTH,
+  verifyRouteToken,
+} from "../_shared/routeToken.ts";
 
 const STATIC_URL = "https://maps.googleapis.com/maps/api/staticmap";
 const MISSING =
   "Missing required fields: originLat, originLng, destLat, destLng, colorHex";
 const FAILED = "Internal server error";
+// Google rejects Static Maps URLs longer than this. v2 drops the route
+// (markers only) rather than send one.
+export const MAX_STATIC_URL_LENGTH = 16_384;
+// Room for a maximum-size route token plus the other fields.
+const MAX_BODY_BYTES = MAX_ROUTE_TOKEN_LENGTH + 2048;
+// Previews are never shared or kept: they draw a person's route.
+const NO_STORE = "private, no-store";
 
 // Dark MTA-inspired map style
 const MAP_STYLES = [
@@ -75,9 +86,33 @@ const readImage: Reader<{ bytes: ArrayBuffer; type: string }> = async (
   };
 };
 
+// v2 forwards only an image: an error page served with 200 is a failure.
+const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)(\s*;.*)?$/i;
+const readTile: Reader<{ bytes: ArrayBuffer; type: string }> = async (
+  res,
+) => {
+  const match = IMAGE_TYPE.exec(res.headers.get("Content-Type") ?? "");
+  if (!res.ok || !match) throw new Error("Static Maps API error");
+  const bytes = await res.arrayBuffer();
+  if (!bytes.byteLength) throw new Error("Static Maps API error");
+  return {
+    outcome: "success",
+    value: { bytes, type: `image/${match[1].toLowerCase()}` },
+  };
+};
+
+export interface MapsDeps extends GoogleDeps {
+  timeoutMs?: number;
+  // Same server-only secret directions-proxy signs route tokens with.
+  routeTokenSecret?: string;
+}
+
 // Legacy maps: one walking Directions call for the polyline, then one Static
 // Maps tile. A failed route still returns a marker-only tile.
-export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
+// v2 (`version: 2`): exactly one Static Maps call, never a route. It draws
+// the route from a valid token, or markers only without one.
+export function createMapsHandler(deps: MapsDeps) {
+  const clock = deps.clock ?? Date.now;
   return async (req: Request) => {
     if (req.method === "OPTIONS") return preflight();
     if (req.method !== "POST") {
@@ -85,8 +120,11 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
     }
     if (!checkRateLimit(req, 15)) return rateLimited();
 
-    const { originLat, originLng, destLat, destLng, colorHex } =
-      await readJson(req) ?? {};
+    const body = await readJson(req, MAX_BODY_BYTES);
+    // A body naming any version is v2 or nothing: never fall back to v1.
+    if (body && body.version !== undefined) return routePreview(body, req);
+
+    const { originLat, originLng, destLat, destLng, colorHex } = body ?? {};
     if (
       originLat == null || originLng == null || destLat == null ||
       destLng == null || !colorHex
@@ -135,7 +173,7 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
         headers: {
           ...CORS_HEADERS,
           "Content-Type": image.type,
-          "Cache-Control": "public, max-age=300",
+          "Cache-Control": NO_STORE,
         },
       });
     } catch (error) {
@@ -146,4 +184,75 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
       google.flush();
     }
   };
+
+  // Everything is validated, the token included, before any reservation or
+  // provider URL: a bad request spends nothing.
+  async function routePreview(body: Record<string, unknown>, req: Request) {
+    if (body.version !== 2) {
+      return jsonError("Unsupported version", 400, "invalid_request");
+    }
+    const { originLat, originLng, destLat, destLng, colorHex, routeToken } =
+      body;
+    if (
+      originLat == null || originLng == null || destLat == null ||
+      destLng == null || colorHex == null
+    ) {
+      return jsonError(MISSING, 400, "invalid_request");
+    }
+    if (!validLatLng(originLat, originLng) || !validLatLng(destLat, destLng)) {
+      return jsonError("Invalid coordinates", 400, "invalid_request");
+    }
+    if (typeof colorHex !== "string" || !/^[0-9A-Fa-f]{6}$/.test(colorHex)) {
+      return jsonError("Invalid colorHex", 400, "invalid_request");
+    }
+    const request = {
+      originLat,
+      originLng,
+      destLat,
+      destLng,
+      color: colorHex,
+    } as MapRequest;
+    // null and absent both mean a deliberately omitted token: markers only.
+    let polyline = "";
+    if (routeToken != null) {
+      const verified = await verifyRouteToken(
+        deps.routeTokenSecret,
+        routeToken,
+        request,
+        clock(),
+      );
+      if (verified === null) {
+        return jsonError("Invalid routeToken", 400, "invalid_request");
+      }
+      polyline = verified;
+    }
+    if (!deps.googleKey) return jsonError(FAILED, 503, "disabled");
+
+    let url = staticMapUrl(request, polyline, deps.googleKey);
+    if (url.length > MAX_STATIC_URL_LENGTH) {
+      url = staticMapUrl(request, "", deps.googleKey);
+    }
+    const google = startGoogle(deps, req);
+    try {
+      const image = await google.call({
+        sku: "static_maps",
+        operation: "route_preview",
+        url,
+        timeoutMs: deps.timeoutMs ?? 8000,
+      }, readTile);
+      return new Response(image.bytes, {
+        headers: {
+          ...CORS_HEADERS,
+          "Content-Type": image.type,
+          "Cache-Control": NO_STORE,
+        },
+      });
+    } catch (error) {
+      if (error instanceof GoogleDenied) return deniedResponse(error, FAILED);
+      console.error("maps-proxy: upstream failure");
+      return jsonError(FAILED, 502, "upstream_failed");
+    } finally {
+      google.flush();
+    }
+  }
 }

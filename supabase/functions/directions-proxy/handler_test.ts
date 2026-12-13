@@ -7,6 +7,9 @@ import {
 } from "./handler.ts";
 import {
   captureConsole,
+  DISABLED,
+  EXHAUSTED,
+  guardSpy,
   hang,
   METER_KEYS,
   meterSpy,
@@ -15,6 +18,7 @@ import {
   SECRET_BODY,
   SECRETS,
 } from "../_shared/testing.ts";
+import { verifyRouteToken } from "../_shared/routeToken.ts";
 
 const start = { lat: 40.7484, lng: -73.9857 };
 const body = {
@@ -336,3 +340,277 @@ Deno.test("meters one Directions attempt and its outcome per request", async () 
     assert(!JSON.stringify(e).match(/\d{2}\.\d/), "no coordinates");
   }
 });
+
+// ----- v2: one walking route plus a signed route token -----
+
+const SECRET = "test-route-secret-0123456789abcdef0123456789";
+const NOW = Date.UTC(2026, 11, 13, 17, 0, 0);
+const POLYLINE = "a~l~Fjk~uOw|@SECRETPOLYLINE";
+const v2 = { version: 2, ...body };
+const v2Route = (points: unknown = POLYLINE): {
+  status: string;
+  routes: { overview_polyline?: unknown; [key: string]: unknown }[];
+} => ({
+  status: "OK",
+  routes: [{
+    legs: [{ duration: { value: 299 }, steps: [step(29, 400)] }],
+    overview_polyline: { points },
+    warnings: [
+      "Walking directions are in beta. Use caution.",
+      "",
+      7,
+    ],
+    copyrights: "Map data ©2026 Google",
+  }],
+});
+
+function v2Handler(
+  respond: Parameters<typeof recorder>[0] = () => Response.json(v2Route()),
+  options: {
+    routeTokenSecret?: string;
+    guard?: ReturnType<typeof guardSpy>;
+    timeoutMs?: number;
+  } = {},
+) {
+  const { fetcher, calls } = recorder(respond);
+  const { meter, summary } = meterSpy();
+  const spy = options.guard ?? guardSpy();
+  const handle = createDirectionsHandler({
+    googleKey: "test-google-key",
+    fetcher,
+    meter,
+    guard: spy.guard,
+    clock: () => NOW,
+    routeTokenSecret: "routeTokenSecret" in options
+      ? options.routeTokenSecret
+      : SECRET,
+    timeoutMs: options.timeoutMs,
+  });
+  return { handle, calls, summary, reservations: spy.reservations };
+}
+
+Deno.test("v2: one walking route with warnings, copyrights and a verifiable token", async () => {
+  const h = v2Handler();
+  const { result: res, lines } = await captureConsole(() =>
+    h.handle(post(v2, { "x-bec-client": "2" }))
+  );
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.deepEqual(Object.keys(json), [
+    "version",
+    "durationMinutes",
+    "blockDescription",
+    "warnings",
+    "copyrights",
+    "routeToken",
+  ]);
+  assert.equal(json.version, 2);
+  assert.equal(json.durationMinutes, 5);
+  assert.equal(json.blockDescription, "five blocks uptown");
+  assert.deepEqual(json.warnings, [
+    "Walking directions are in beta. Use caution.",
+  ]);
+  assert.equal(json.copyrights, "Map data ©2026 Google");
+  assert.equal(typeof json.routeToken, "string");
+  assert(!json.routeToken.includes("test-google-key"));
+  assert(
+    !atob(json.routeToken.split(".")[0].replace(/-/g, "+").replace(/_/g, "/"))
+      .includes("test-google-key"),
+  );
+
+  // Exactly one Directions call, guarded as walk_route.
+  assert.equal(h.calls.length, 1);
+  const url = new URL(h.calls[0].url);
+  assert.equal(url.pathname, "/maps/api/directions/json");
+  assert.equal(url.searchParams.get("mode"), "walking");
+  assert.equal(url.searchParams.get("origin"), "40.7484,-73.9857");
+  assert.equal(url.searchParams.get("destination"), "40.7516,-73.9834");
+  assert.deepEqual(h.reservations, ["directions walk_route"]);
+  assert.deepEqual(h.summary(), [
+    "directions walk_route v2 attempt",
+    "directions walk_route v2 success",
+  ]);
+
+  // The token verifies for these endpoints until it expires.
+  assert.equal(
+    await verifyRouteToken(SECRET, json.routeToken, body, NOW),
+    POLYLINE,
+  );
+  assert.equal(
+    await verifyRouteToken(SECRET, json.routeToken, body, NOW + 299_000),
+    POLYLINE,
+  );
+  assert.equal(
+    await verifyRouteToken(SECRET, json.routeToken, body, NOW + 300_000),
+    null,
+  );
+  assert.equal(
+    await verifyRouteToken(SECRET + "x", json.routeToken, body, NOW),
+    null,
+  );
+  assert.equal(
+    await verifyRouteToken(
+      SECRET,
+      json.routeToken,
+      { ...body, destLat: 40.7517 },
+      NOW,
+    ),
+    null,
+  );
+  assert.deepEqual(lines, []);
+});
+
+Deno.test("v2 legacy fields keep the legacy minutes and blocks", async () => {
+  const legacy = await (await handler(() => Response.json(v2Route())).handle(
+    post(body),
+  )).json();
+  const next = await (await v2Handler().handle(post(v2))).json();
+  assert.deepEqual(legacy, {
+    durationMinutes: next.durationMinutes,
+    blockDescription: next.blockDescription,
+  });
+});
+
+Deno.test("v2 without a usable secret or polyline returns the route without a token", async () => {
+  const cases: [string | undefined, unknown][] = [
+    [undefined, POLYLINE],
+    ["", POLYLINE],
+    ["too-short-secret", POLYLINE],
+    [SECRET, "missing"],
+    [SECRET, null],
+    [SECRET, ""],
+    [SECRET, "not a polyline\n"],
+    [SECRET, "?".repeat(13_000)], // the token would pass 16 KiB
+  ];
+  for (const [routeTokenSecret, points] of cases) {
+    const route = v2Route(points);
+    if (points === "missing") delete route.routes[0].overview_polyline;
+    const h = v2Handler(() => Response.json(route), { routeTokenSecret });
+    const res = await h.handle(post(v2));
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.version, 2);
+    assert.equal(json.durationMinutes, 5);
+    assert.equal("routeToken" in json, false);
+    assert.equal(h.calls.length, 1);
+  }
+  // Just under the limit still signs.
+  const big = v2Handler(() => Response.json(v2Route("?".repeat(12_000))));
+  const { routeToken } = await (await big.handle(post(v2))).json();
+  assert(routeToken.length <= 16 * 1024);
+  assert.equal(
+    await verifyRouteToken(SECRET, routeToken, body, NOW),
+    "?".repeat(12_000),
+  );
+});
+
+Deno.test("malformed v2 is a 400 and never falls back to v1", async () => {
+  const h = v2Handler();
+  const cases: [unknown, string][] = [
+    [{ ...v2, version: 1 }, "Unsupported version"],
+    [{ ...v2, version: "2" }, "Unsupported version"],
+    [{ ...v2, version: null }, "Unsupported version"],
+    [{ ...body, version: 3 }, "Unsupported version"],
+    [{ version: 2 }, MISSING_V2],
+    [{ ...v2, destLng: null }, MISSING_V2],
+    [{ ...v2, originLat: "40.7484" }, "Invalid coordinates"],
+    [{ ...v2, originLat: 90.5 }, "Invalid coordinates"],
+    [{ ...v2, destLng: 180.01 }, "Invalid coordinates"],
+    [
+      `{"version":2,"originLat":1e999,"originLng":0,"destLat":0,"destLng":0}`,
+      "Invalid coordinates",
+    ],
+  ];
+  for (const [input, error] of cases) {
+    const res = await h.handle(post(input));
+    assert.equal(res.status, 400, JSON.stringify(input));
+    assert.deepEqual(await res.json(), { error, code: "invalid_request" });
+  }
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(h.reservations, []);
+  assert.deepEqual(h.summary(), []);
+});
+
+Deno.test("v2 denials: off is 503 disabled, a cap is 429, a missing guard fails closed", async () => {
+  const off = v2Handler(undefined, { guard: guardSpy(DISABLED) });
+  const res = await off.handle(post(v2));
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), {
+    error: "Internal server error",
+    code: "disabled",
+  });
+  assert.equal(off.calls.length, 0);
+
+  const capped = v2Handler(undefined, { guard: guardSpy(EXHAUSTED) });
+  const limited = await capped.handle(post(v2));
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("Retry-After"), "3600");
+  assert.deepEqual(await limited.json(), {
+    error: "Too many requests",
+    code: "budget_exhausted",
+  });
+  assert.equal(capped.calls.length, 0);
+
+  // No guard configured: legacy routes still run, walk_route does not.
+  const { fetcher, calls } = recorder(() => Response.json(v2Route()));
+  const unguarded = createDirectionsHandler({
+    googleKey: "test-google-key",
+    fetcher,
+    routeTokenSecret: SECRET,
+  });
+  const closed = await unguarded(post(v2));
+  assert.equal(closed.status, 503);
+  assert.equal((await closed.json()).code, "guard_unavailable");
+  assert.equal(calls.length, 0);
+  assert.equal((await unguarded(post(body))).status, 200);
+  assert.equal(calls.length, 1);
+});
+
+Deno.test("v2: no route is 404, failures are 502 and nothing sensitive is logged", async () => {
+  const none = v2Handler(() =>
+    Response.json({ status: "ZERO_RESULTS", routes: [] })
+  );
+  const res = await none.handle(post(v2));
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), {
+    error: "No route found",
+    code: "no_route",
+  });
+  assert.deepEqual(none.summary(), [
+    "directions walk_route legacy attempt",
+    "directions walk_route legacy empty",
+  ]);
+
+  const failures: Parameters<typeof recorder>[0][] = [
+    () => new Response(SECRET_BODY, { status: 500 }),
+    () =>
+      Response.json({
+        status: "OVER_QUERY_LIMIT",
+        error_message: JSON.parse(SECRET_BODY).error.message,
+      }),
+    () => {
+      throw new TypeError(
+        "error sending request for url (https://maps.googleapis.com/?key=AIzaSyFAKE-SECRET-0000&origin=40.7128)",
+      );
+    },
+    hang,
+  ];
+  for (const respond of failures) {
+    const h = v2Handler(respond, { timeoutMs: 10 });
+    const { result, lines } = await captureConsole(() => h.handle(post(v2)));
+    assert.equal(result.status, 502);
+    const text = await result.text();
+    assert.deepEqual(JSON.parse(text), {
+      error: "Internal server error",
+      code: "upstream_failed",
+    });
+    assert.equal(h.calls.length, 1, "no automatic paid retries");
+    for (const secret of [...SECRETS, SECRET, "40.7484", "-73.98"]) {
+      assert(!lines.join("\n").includes(secret), `logged ${secret}`);
+      assert(!text.includes(secret));
+    }
+  }
+});
+
+const MISSING_V2 =
+  "Missing required fields: originLat, originLng, destLat, destLng";
