@@ -153,3 +153,113 @@ Deno.test("queue errors, bad paths and image limits preserve search", async () =
     });
   }
 });
+
+Deno.test("classifier usage is recorded without names or addresses; a meter failure cannot fail the add", async () => {
+  for (const meterUp of [true, false]) {
+    const calls: string[] = [];
+    let recorded: Record<string, unknown> | undefined;
+    const db = stub((path, args) => {
+      calls.push(path);
+      switch (path) {
+        case "food_by_name":
+          return null;
+        case "food_resolve_reserve":
+          return true;
+        case "food_usage_record":
+          if (!meterUp) throw new Error("meter down");
+          recorded = args;
+          return true;
+        case "food_register":
+          return ramen;
+        case "food_art_request":
+          return { status: "limited", path: null };
+      }
+      throw new Error("unexpected call");
+    });
+    let resolves = 0;
+    const handler = createCatalogHandler({
+      ...config,
+      db,
+      resolve: ({ onUsage }) => {
+        resolves++;
+        onUsage?.({
+          operation: "classify",
+          model: "test",
+          promptVersion: 1,
+          outcome: "ok",
+          usage: {
+            inputText: 400,
+            inputImage: 0,
+            inputUnsplit: 0,
+            cachedInput: 0,
+            outputText: 30,
+            outputImage: 0,
+            reasoning: 0,
+          },
+        });
+        return Promise.resolve(ramen);
+      },
+    });
+    const result = await handler(req({ name: "ramen noodles" }));
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).key, "ramen");
+    assert.equal(resolves, 1);
+    assert.deepEqual(calls, [
+      "food_by_name",
+      "food_resolve_reserve",
+      "food_usage_record",
+      "food_register",
+      "food_art_request",
+    ]);
+    if (meterUp) {
+      assert.deepEqual(recorded, {
+        p_operation: "classify",
+        p_model: "test",
+        p_prompt_version: 1,
+        p_outcome: "ok",
+        p_input_text: 400,
+        p_input_image: 0,
+        p_input_unsplit: 0,
+        p_cached_input: 0,
+        p_output_text: 30,
+        p_output_image: 0,
+        p_reasoning: 0,
+      });
+      assert(!/ramen|192\.0\.2\.1/.test(JSON.stringify(recorded)));
+    }
+  }
+});
+
+Deno.test("a failed classification is still metered before the 503", async () => {
+  const calls: string[] = [];
+  const db = stub((path, args) => {
+    calls.push(path);
+    if (path === "food_by_name") return null;
+    if (path === "food_resolve_reserve") return true;
+    if (path === "food_usage_record") {
+      assert.equal(args.p_outcome, "incomplete");
+      return true;
+    }
+    throw new Error("unexpected call");
+  });
+  const handler = createCatalogHandler({
+    ...config,
+    db,
+    resolve: ({ onUsage }) => {
+      onUsage?.({
+        operation: "classify",
+        model: "test",
+        promptVersion: 1,
+        outcome: "incomplete",
+        usage: null,
+      });
+      return Promise.reject(new Error("Food resolution unavailable"));
+    },
+  });
+  assert.equal((await handler(req({ name: "ramen" }))).status, 503);
+  assert.deepEqual(calls, [
+    "food_by_name",
+    "food_resolve_reserve",
+    "food_usage_record",
+  ]);
+});

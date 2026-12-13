@@ -1,4 +1,5 @@
 import { type CatalogEntry, type Service } from "../_shared/foodCatalog.ts";
+import type { UsageReport } from "../_shared/foodUsage.ts";
 import { normalizeName, resolveFood, validKey } from "./resolve.ts";
 
 interface Options {
@@ -115,12 +116,20 @@ export function createCatalogHandler(
             p_requester: requester,
           })
         ) return error(429);
-        const result = await resolve({
-          name,
-          apiKey,
-          model,
-          signal: AbortSignal.timeout(10000),
-        });
+        const usage: UsageReport[] = [];
+        let result;
+        try {
+          result = await resolve({
+            name,
+            apiKey,
+            model,
+            signal: AbortSignal.timeout(10000),
+            onUsage: (report) => usage.push(report),
+          });
+        } finally {
+          // Best effort and never retried. A lost record cannot fail the add.
+          await Promise.all(usage.map((report) => db.recordUsage(report)));
+        }
         if (!result) return error(422);
         food = await db.rpc<CatalogEntry>("food_register", {
           p_digest: alias,

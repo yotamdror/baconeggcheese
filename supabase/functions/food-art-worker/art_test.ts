@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { PNG } from "npm:pngjs@7.0.0";
+import type { UsageReport } from "../_shared/foodUsage.ts";
 import { generateArtwork, NonRetryableError } from "./art.ts";
 
 // Synthetic PNG fixtures exercise the parser and alpha thresholds offline.
@@ -18,6 +19,7 @@ const encoded = png.toString("base64");
 const opts = {
   dish: "chopped cheese",
   prompt: "Sketch bold splotches of color",
+  promptVersion: 3,
   references: [2, 3, 4, 5].map((inset) => square(20, inset)),
   apiKey: "test-secret",
   imageModel: "image-test",
@@ -37,8 +39,31 @@ const message = (result: unknown) => ({
     content: [{ type: "output_text", text: JSON.stringify(result) }],
   }],
 });
-const artwork = (image = encoded) =>
-  Response.json({ data: [{ b64_json: image }] });
+const artwork = (image = encoded, usage?: unknown) =>
+  Response.json({ data: [{ b64_json: image }], usage });
+const editUsage = {
+  input_tokens: 1300,
+  input_tokens_details: { text_tokens: 240, image_tokens: 1060 },
+  output_tokens: 439,
+  total_tokens: 1739,
+};
+const reviewUsage = {
+  input_tokens: 610,
+  input_tokens_details: { cached_tokens: 0 },
+  output_tokens: 48,
+  output_tokens_details: { reasoning_tokens: 16 },
+  total_tokens: 658,
+};
+const tokens = (fields: Partial<NonNullable<UsageReport["usage"]>>) => ({
+  inputText: 0,
+  inputImage: 0,
+  inputUnsplit: 0,
+  cachedInput: 0,
+  outputText: 0,
+  outputImage: 0,
+  reasoning: 0,
+  ...fields,
+});
 
 Deno.test("one transparent image, four ordered references and a strict review", async () => {
   const calls: string[] = [];
@@ -199,4 +224,180 @@ Deno.test("errors contain no provider body or key and only transient failures re
     });
     assert.equal(calls, 1);
   }
+});
+
+Deno.test("edit and review usage are metered separately before any validation", async () => {
+  const reports: UsageReport[] = [];
+  const fetcher: typeof fetch = (url) =>
+    Promise.resolve(
+      String(url).endsWith("/edits")
+        ? artwork(encoded, editUsage)
+        : Response.json({ ...message(approval), usage: reviewUsage }),
+    );
+  await generateArtwork({
+    ...opts,
+    fetcher,
+    onUsage: (report) => reports.push(report),
+  });
+  assert.deepEqual(reports, [{
+    operation: "edit",
+    model: "image-test",
+    promptVersion: 3,
+    outcome: "ok",
+    usage: tokens({ inputText: 240, inputImage: 1060, outputImage: 439 }),
+  }, {
+    operation: "review",
+    model: "review-test",
+    promptVersion: 3,
+    outcome: "ok",
+    usage: tokens({ inputUnsplit: 610, outputText: 48, reasoning: 16 }),
+  }]);
+  // Aggregate only: no food name, prompt, image or key in any report.
+  const serialized = JSON.stringify(reports);
+  for (
+    const secret of [
+      "chopped",
+      "splotches",
+      encoded.slice(0, 40),
+      "test-secret",
+    ]
+  ) {
+    assert(!serialized.includes(secret));
+  }
+});
+
+Deno.test("a malformed PNG still records the paid edit and never reaches review", async () => {
+  const reports: UsageReport[] = [];
+  let calls = 0;
+  const fetcher: typeof fetch = () => {
+    calls++;
+    return Promise.resolve(
+      artwork(Buffer.from("not a PNG").toString("base64"), editUsage),
+    );
+  };
+  await assert.rejects(
+    generateArtwork({ ...opts, fetcher, onUsage: (r) => reports.push(r) }),
+  );
+  assert.equal(calls, 1);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].outcome, "invalid");
+  assert.equal(reports[0].usage?.outputImage, 439);
+});
+
+Deno.test("a review rejection is metered with its usage and nothing publishes", async () => {
+  for (
+    const [verdict, outcome] of [
+      [message({ ...approval, same_style: false }), "rejected"],
+      [message({ ...approval, safe: false }), "rejected"],
+      [{ ...message(approval), status: "incomplete" }, "incomplete"],
+      [{
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "refusal" }] }],
+      }, "rejected"],
+      [{ status: "completed", output: [] }, "invalid"],
+    ] as const
+  ) {
+    const reports: UsageReport[] = [];
+    const fetcher: typeof fetch = (url) =>
+      Promise.resolve(
+        String(url).endsWith("/edits")
+          ? artwork(encoded, editUsage)
+          : Response.json({ ...verdict, usage: reviewUsage }),
+      );
+    await assert.rejects(
+      generateArtwork({ ...opts, fetcher, onUsage: (r) => reports.push(r) }),
+    );
+    assert.deepEqual(reports.map((r) => [r.operation, r.outcome]), [
+      ["edit", "ok"],
+      ["review", outcome],
+    ]);
+    assert.equal(reports[1].usage?.inputUnsplit, 610);
+  }
+});
+
+Deno.test("missing usage and network failures count as unknown charges", async () => {
+  const reports: UsageReport[] = [];
+  const fetcher: typeof fetch = (url) =>
+    String(url).endsWith("/edits")
+      ? Promise.resolve(artwork(encoded, { input_tokens: "many" }))
+      : Promise.reject(new TypeError("connection reset"));
+  await assert.rejects(
+    generateArtwork({ ...opts, fetcher, onUsage: (r) => reports.push(r) }),
+    (e: Error) => !(e instanceof NonRetryableError),
+  );
+  assert.deepEqual(reports.map((r) => [r.operation, r.outcome, r.usage]), [
+    ["edit", "ok", null],
+    ["review", "transient", null],
+  ]);
+});
+
+Deno.test("terminal and transient provider codes; bodies never leak", async () => {
+  const body = (code: string) =>
+    JSON.stringify({
+      error: {
+        code,
+        message: "secret provider diagnostics for chopped cheese",
+      },
+    });
+  for (
+    const [status, payload, terminal] of [
+      [400, body("moderation_blocked"), true],
+      [400, body("unsupported_value"), true],
+      [401, body("invalid_api_key"), true],
+      [403, "secret provider diagnostics", true],
+      [429, body("insufficient_quota"), true],
+      [429, body("rate_limit_exceeded"), false],
+      [429, "secret provider diagnostics", false],
+      [429, body("secret_code_from_provider"), false],
+      [408, "", false],
+      [500, body("insufficient_quota"), false],
+      [503, "secret provider diagnostics", false],
+    ] as const
+  ) {
+    const reports: UsageReport[] = [];
+    let calls = 0;
+    const fetcher: typeof fetch = () => {
+      calls++;
+      return Promise.resolve(new Response(payload, { status }));
+    };
+    await assert.rejects(
+      generateArtwork({ ...opts, fetcher, onUsage: (r) => reports.push(r) }),
+      (e: Error) => {
+        assert.doesNotMatch(e.message, /secret|chopped/);
+        assert.equal(e instanceof NonRetryableError, terminal, `${status}`);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(reports.map((r) => [r.outcome, r.usage]), [
+      [terminal ? "terminal" : "transient", null],
+    ]);
+  }
+  const quota = () =>
+    Promise.resolve(new Response(body("insufficient_quota"), { status: 429 }));
+  await assert.rejects(
+    generateArtwork({ ...opts, fetcher: quota }),
+    /images\/edits \(429 insufficient_quota\)/,
+  );
+});
+
+Deno.test("a failing meter callback cannot change the result or add a call", async () => {
+  let calls = 0;
+  const fetcher: typeof fetch = (url) => {
+    calls++;
+    return Promise.resolve(
+      String(url).endsWith("/edits")
+        ? artwork(encoded, editUsage)
+        : Response.json(message(approval)),
+    );
+  };
+  const result = await generateArtwork({
+    ...opts,
+    fetcher,
+    onUsage: () => {
+      throw new Error("meter down");
+    },
+  });
+  assert.deepEqual(result, png);
+  assert.equal(calls, 2);
 });
