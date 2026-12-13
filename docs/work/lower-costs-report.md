@@ -70,7 +70,7 @@ decide after a month.
 | `supabase/tests/run-local.sh` (disposable Postgres 16, 9 migrations) | 6 of 6 suites pass |
 | 50 callers racing for 2 Google units (local DB) | 2 calls, 48 × 429 |
 | 24 callers racing for one art claim (local DB) | 1 job, 1 claim, 1 paid unit |
-| iPhone build and tests | **not run** (no Xcode here) |
+| iPhone build and tests | **not run** (no Xcode here). An independent read-through found no compile errors and fixed 4 logic bugs; its confidence the target builds is about 85% |
 
 ## Not verified
 
@@ -102,3 +102,25 @@ decide after a month.
 Rollback: turn a feature's operation off (the phone falls back to estimate and link), or
 redeploy one function. Never drop the counter tables. See `supabase/GOOGLE_BUDGET.md` and
 `supabase/FOOD_ART.md`.
+
+## Visual changes waiting for your approval
+
+Built but not yet seen on a screen. Screenshots need the Mac build.
+
+- The caption under the big number reads `MIN WALK · ROUGHLY` while the time is a straight-line
+  estimate.
+- From a typed place, `FROM UNION SQUARE` replaces the arrow and compass word.
+- The drawer's peek row carries a small "Google Maps" credit (Google requires it).
+- New quiet drawer rows: `Near · Me`, `Find a spot`, `Saved spots`, then `My foods`.
+- A `Walking directions` row with a heart beside it, above the rows.
+- The map tile fits instead of filling, with no gradient fades, so Google's logo stays visible.
+- New screens in the existing manual-entry style: Search near, Find a spot, spot detail,
+  Saved spots.
+
+## Found in passing, not changed
+
+- `FoodCatalog.swift` (unchanged code): its `NoRedirects` delegate has the wrong signature, so
+  art downloads still follow redirects.
+- `submit-feedback` imports from deno.land; it cannot be type-checked here.
+- Rare: if a refresh outside Manhattan changes the nearest spot while the drawer is open, one
+  route can be requested before the drawer closes.
