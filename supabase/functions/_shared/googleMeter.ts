@@ -4,19 +4,22 @@
 // coordinates, route, place ID, session token, address or a device ID.
 import type { Service } from "./foodCatalog.ts";
 
-// Billing SKU = endpoint + the highest field-mask tier it requests.
-// Keep in step with the check constraint in 20261213030000_google_budget.sql.
+// Billing SKU = endpoint + the highest field-mask tier it requests. Every
+// SKU in docs/lower-costs/economics.md. Keep in step with both check
+// constraints in 20261213030000_google_budget.sql.
 export type Sku =
   | "places_text_enterprise_atmosphere"
   | "places_nearby_enterprise_atmosphere"
   | "places_text_enterprise"
   | "places_nearby_enterprise"
   | "places_text_pro"
+  | "places_text_ids"
+  | "places_details_enterprise_atmosphere"
   | "places_details_enterprise"
   | "places_details_essentials"
   | "places_autocomplete"
-  | "places_text_ids"
   | "directions"
+  | "compute_routes_essentials"
   | "static_maps";
 
 // Phone-facing features. Legacy ones serve shipped apps.

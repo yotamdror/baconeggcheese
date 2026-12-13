@@ -210,11 +210,18 @@ do $$
 begin
   assert (select array_agg(sku order by sku) from public.google_budget_skus
           where mode = 'observe' and daily_limit is null and monthly_limit is null)
-    = array['directions', 'places_nearby_enterprise', 'places_text_enterprise',
-            'places_text_pro', 'static_maps'];
+    = array['directions', 'places_nearby_enterprise',
+            'places_nearby_enterprise_atmosphere', 'places_text_enterprise',
+            'places_text_enterprise_atmosphere', 'places_text_pro', 'static_maps'];
   assert (select array_agg(sku order by sku) from public.google_budget_skus where mode = 'off')
-    = array['places_autocomplete', 'places_details_enterprise',
+    = array['compute_routes_essentials', 'places_autocomplete',
+            'places_details_enterprise', 'places_details_enterprise_atmosphere',
             'places_details_essentials', 'places_text_ids'];
+  -- The meter accepts exactly the guard's SKUs.
+  assert (select pg_get_constraintdef(oid) from pg_constraint
+          where conrelid = 'public.google_usage_daily'::regclass and conname like '%sku_check')
+    = (select pg_get_constraintdef(oid) from pg_constraint
+       where conrelid = 'public.google_budget_skus'::regclass and conname like '%sku_check');
   assert (select array_agg(operation order by operation) from public.google_budget_operations
           where enabled) = array['directions_legacy', 'food_search', 'geocode', 'maps_legacy'];
   assert (select array_agg(operation order by operation) from public.google_budget_operations
@@ -397,7 +404,7 @@ begin
   foreach r in array array[
     public.google_reserve_at('places_details_essentials', 'spot_details', '2026-12-13 20:00Z'),
     public.google_reserve_at('places_autocomplete', 'origin_suggest', '2026-12-13 20:00Z'),
-    public.google_reserve_at('places_text_enterprise_atmosphere', 'food_search', '2026-12-13 20:00Z'),
+    public.google_reserve_at('places_text_enterprise_plus', 'food_search', '2026-12-13 20:00Z'),
     public.google_reserve_at('places_text_pro', 'teleport', '2026-12-13 20:00Z'),
     public.google_reserve_at(null, 'geocode', '2026-12-13 20:00Z'),
     public.google_reserve_at('places_text_pro', 'geocode', null)

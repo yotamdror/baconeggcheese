@@ -11,8 +11,10 @@ create table public.google_usage_daily (
   sku text not null check (sku in (
     'places_text_enterprise_atmosphere', 'places_nearby_enterprise_atmosphere',
     'places_text_enterprise', 'places_nearby_enterprise', 'places_text_pro',
+    'places_text_ids', 'places_details_enterprise_atmosphere',
     'places_details_enterprise', 'places_details_essentials',
-    'places_autocomplete', 'places_text_ids', 'directions', 'static_maps')),
+    'places_autocomplete', 'directions', 'compute_routes_essentials',
+    'static_maps')),
   operation text not null check (operation ~ '^[a-z][a-z0-9_]{1,31}$'),
   client text not null check (client in ('legacy', 'v2')),
   outcome text not null check (outcome in ('attempt', 'success', 'empty', 'failure', 'denied')),
@@ -69,23 +71,31 @@ create table public.google_budget_switch (
 );
 insert into public.google_budget_switch default values;
 
--- Server-owned SKU set. observe counts and allows; enforce also applies the
--- limits (null = no limit); off denies. Existing paths start in observe
--- with no limits. SKUs only new optional paths use start off.
+-- Server-owned SKU set: every SKU in docs/lower-costs/economics.md. observe
+-- counts and allows; enforce also applies the limits (null = no limit); off
+-- denies. SKUs shipped paths use start in observe with no limits, including
+-- the review-bearing Atmosphere SKUs so the Places mask can be rolled back
+-- on its own. SKUs only new optional paths would use start off.
 create table public.google_budget_skus (
   sku text primary key check (sku in (
+    'places_text_enterprise_atmosphere', 'places_nearby_enterprise_atmosphere',
     'places_text_enterprise', 'places_nearby_enterprise', 'places_text_pro',
+    'places_text_ids', 'places_details_enterprise_atmosphere',
     'places_details_enterprise', 'places_details_essentials',
-    'places_autocomplete', 'places_text_ids', 'directions', 'static_maps')),
+    'places_autocomplete', 'directions', 'compute_routes_essentials',
+    'static_maps')),
   mode text not null default 'off' check (mode in ('observe', 'enforce', 'off')),
   daily_limit integer check (daily_limit >= 0),
   monthly_limit integer check (monthly_limit >= 0)
 );
 insert into public.google_budget_skus (sku, mode) values
+  ('places_text_enterprise_atmosphere', 'observe'),
+  ('places_nearby_enterprise_atmosphere', 'observe'),
   ('places_text_enterprise', 'observe'), ('places_nearby_enterprise', 'observe'),
   ('places_text_pro', 'observe'), ('directions', 'observe'), ('static_maps', 'observe'),
+  ('places_text_ids', 'off'), ('places_details_enterprise_atmosphere', 'off'),
   ('places_details_enterprise', 'off'), ('places_details_essentials', 'off'),
-  ('places_autocomplete', 'off'), ('places_text_ids', 'off');
+  ('places_autocomplete', 'off'), ('compute_routes_essentials', 'off');
 
 -- Phone-facing features. Shipped apps' operations stay on; new optional
 -- ones start off and need an explicit switch (and an enforced SKU ceiling).
