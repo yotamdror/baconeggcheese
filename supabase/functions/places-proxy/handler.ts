@@ -1,13 +1,26 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
+import {
+  attributionsOf,
+  deniedResponse,
+  GoogleDenied,
+  type GoogleDeps,
+  jsonError,
+  jsonOk,
+  preflight,
+  rateLimited,
+  type Reader,
+  readJson,
+  startGoogle,
+} from "../_shared/google.ts";
+import { placesSku } from "../_shared/googleMeter.ts";
 
 // lookupFood reads a server-approved canonical key. The caller cannot supply
 // a Google query or use an unregistered food to trigger a paid search.
-interface Dependencies {
+interface Dependencies extends GoogleDeps {
   lookupFood: (key: string) => Promise<{ key: string; search: string } | null>;
-  googleKey: string;
   supabaseUrl: string;
   anonKey: string;
-  fetcher?: (url: string, init: RequestInit) => Promise<Response>;
+  timeoutMs?: number;
 }
 
 interface Coordinates {
@@ -18,55 +31,35 @@ interface Coordinates {
 interface GooglePlace {
   id?: string;
   displayName?: { text?: string };
+  formattedAddress?: string;
   location?: Coordinates;
   currentOpeningHours?: Record<string, unknown>;
   regularOpeningHours?: Record<string, unknown>;
-  reviews?: unknown;
+  attributions?: unknown;
 }
 
 const PLACES_BASE = "https://places.googleapis.com/v1";
 const RADIUS_METERS = 1200; // ~15 min walk at 80 m/min
 
-const FIELD_MASK = [
+// One mask for every path. Hours alone keep the Enterprise SKU; reviews
+// (Enterprise + Atmosphere), rating, price and Maps URI are never shown.
+// attributions is in the IDs-only tier and does not raise the SKU.
+export const FIELD_MASK = [
   "places.id",
   "places.displayName",
   "places.formattedAddress",
   "places.location",
-  "places.rating",
   "places.currentOpeningHours.openNow",
   "places.currentOpeningHours.periods",
   "places.regularOpeningHours.openNow",
   "places.regularOpeningHours.periods",
-  "places.priceLevel",
-  "places.googleMapsUri",
+  "places.attributions",
 ].join(",");
-
-const REVIEW_KEYWORDS: Record<string, string[]> = {
-  bagel: ["bagel"],
-  pizza: ["pizza"],
-};
-
-function reviewIsRelevant(text: string, category: string): boolean {
-  const lower = text.toLowerCase();
-  if (category === "bec") {
-    return lower.includes("egg") && lower.includes("cheese");
-  }
-  return (REVIEW_KEYWORDS[category] ?? []).some((k) => lower.includes(k));
-}
-
-function wordCount(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
-}
-
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
-};
 
 // Returns "closes 11pm" or "opens 7am" using NYC local time and the place's period data.
 function computeHoursLabel(
   openingHours: Record<string, unknown> | null | undefined,
+  now: Date,
 ): string | null {
   if (!openingHours) return null;
   const openNow = openingHours.openNow as boolean | undefined;
@@ -79,7 +72,6 @@ function computeHoursLabel(
   if (!periods?.length) return null;
 
   // Current NYC time components
-  const now = new Date();
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
     weekday: "long",
@@ -145,8 +137,9 @@ function computeHoursLabel(
 }
 
 function validCoordinates(latitude: unknown, longitude: unknown) {
-  return typeof latitude === "number" && Math.abs(latitude) <= 90 &&
-    typeof longitude === "number" && Math.abs(longitude) <= 180;
+  return typeof latitude === "number" && Number.isFinite(latitude) &&
+    Math.abs(latitude) <= 90 && typeof longitude === "number" &&
+    Number.isFinite(longitude) && Math.abs(longitude) <= 180;
 }
 
 // Text Search only biases the ranking towards the circle. Enforce its
@@ -175,146 +168,134 @@ function usableMatch(place: GooglePlace, center: Coordinates): boolean {
 }
 
 export function createPlacesHandler(deps: Dependencies) {
+  const clock = deps.clock ?? Date.now;
   return async (req: Request) => {
-    if (req.method === "OPTIONS") {
-      return new Response("ok", { headers: CORS_HEADERS });
+    if (req.method === "OPTIONS") return preflight();
+    if (req.method !== "POST") {
+      return jsonError("Use POST", 405, "invalid_request");
     }
-    if (req.method !== "POST") return jsonError("Use POST", 405);
-    if (!checkRateLimit(req, 20)) return jsonError("Too many requests", 429);
+    if (!checkRateLimit(req, 20)) return rateLimited();
 
-    const { category, latitude, longitude } =
-      await req.json().catch(() => null) ?? {};
+    const { category, latitude, longitude } = await readJson(req) ?? {};
     if (
       typeof category !== "string" || category.length > 64 ||
       !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(category) ||
       !validCoordinates(latitude, longitude)
     ) {
-      return jsonError("Invalid category or coordinates", 400);
+      return jsonError(
+        "Invalid category or coordinates",
+        400,
+        "invalid_request",
+      );
+    }
+    if (!deps.googleKey) {
+      return jsonError("Place search unavailable", 503, "disabled");
     }
 
+    const google = startGoogle(deps, req);
     try {
       const custom = !["bec", "bagel", "pizza"].includes(category);
-      const center = { latitude, longitude };
+      const center = { latitude, longitude } as Coordinates;
       let query = category === "bec" ? "bacon egg and cheese" : category;
       if (custom) {
         const food = await deps.lookupFood(category);
         if (!food || food.key !== category || !food.search.trim()) {
-          return jsonError("Unknown category", 400);
+          return jsonError("Unknown category", 400, "invalid_request");
         }
         query = food.search;
       }
 
-      const results = category === "pizza"
-        ? await searchNearbyPizza(deps, center)
-        : await searchByText(deps, query, center, custom);
+      const search = category === "pizza"
+        ? nearbyPizza(center)
+        : textSearch(query, center, custom);
+      const results = await google.call({
+        sku: placesSku(search.endpoint, FIELD_MASK),
+        operation: "food_search",
+        url: `${PLACES_BASE}/places:${search.endpoint}`,
+        init: {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": deps.googleKey,
+            "X-Goog-FieldMask": FIELD_MASK,
+          },
+          body: JSON.stringify({
+            ...search.params,
+            rankPreference: "DISTANCE",
+            maxResultCount: 10,
+            languageCode: "en",
+          }),
+        },
+        timeoutMs: deps.timeoutMs ?? 10_000,
+      }, readPlaces);
 
+      const now = new Date(clock());
       const places = results
         .filter((place) => !custom || usableMatch(place, center))
         .map((place) => {
-          const reviews = custom ? [] : pickAllReviews(place.reviews, category);
           const hours = custom && place.currentOpeningHours?.openNow == null
             ? place.regularOpeningHours
             : place.currentOpeningHours ?? place.regularOpeningHours;
+          // Explicit fields only. Shipped apps decode both review keys as
+          // optional; they stay empty.
           return {
-            ...place,
-            hoursLabel: computeHoursLabel(hours),
-            highlightedReview: reviews[0] ?? null,
-            reviews,
+            id: place.id,
+            displayName: place.displayName,
+            formattedAddress: place.formattedAddress,
+            location: place.location,
+            currentOpeningHours: place.currentOpeningHours,
+            regularOpeningHours: place.regularOpeningHours,
+            attributions: attributionsOf(place.attributions),
+            hoursLabel: computeHoursLabel(hours, now),
+            highlightedReview: null,
+            reviews: [],
           };
         });
 
       // The existing usage_events table only accepts the three built-in IDs.
       if (!custom) void logUsageEvent(deps, category, places.length);
 
-      return new Response(JSON.stringify({ places }), {
-        headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-      });
-    } catch {
+      return jsonOk({ places });
+    } catch (error) {
+      // A denial is never an empty list: the phone must not show "closed".
+      if (error instanceof GoogleDenied) {
+        return deniedResponse(error, "Place search unavailable");
+      }
       // Don't log the request or upstream response: both can contain coordinates.
-      return jsonError("Place search unavailable", 502);
+      return jsonError("Place search unavailable", 502, "upstream_failed");
+    } finally {
+      google.flush();
     }
   };
 }
 
-function searchNearbyPizza(deps: Dependencies, center: Coordinates) {
-  return search(deps, "searchNearby", {
-    includedTypes: ["pizza_restaurant"],
-    locationRestriction: { circle: { center, radius: RADIUS_METERS } },
-  }, false);
-}
-
-function searchByText(
-  deps: Dependencies,
-  query: string,
-  center: Coordinates,
-  custom: boolean,
-) {
-  return search(deps, "searchText", {
-    textQuery: query,
-    locationBias: { circle: { center, radius: RADIUS_METERS } },
-    ...(custom ? { openNow: true } : {}),
-  }, custom);
-}
-
-async function search(
-  deps: Dependencies,
-  endpoint: "searchNearby" | "searchText",
-  params: Record<string, unknown>,
-  custom: boolean,
-): Promise<GooglePlace[]> {
-  const res = await (deps.fetcher ?? fetch)(
-    `${PLACES_BASE}/places:${endpoint}`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": deps.googleKey,
-        "X-Goog-FieldMask": custom
-          ? FIELD_MASK
-          : FIELD_MASK + ",places.reviews",
-      },
-      body: JSON.stringify({
-        ...params,
-        rankPreference: "DISTANCE",
-        maxResultCount: 10,
-        languageCode: "en",
-      }),
+function nearbyPizza(center: Coordinates) {
+  return {
+    endpoint: "searchNearby" as const,
+    params: {
+      includedTypes: ["pizza_restaurant"],
+      locationRestriction: { circle: { center, radius: RADIUS_METERS } },
     },
-  );
+  };
+}
 
-  if (!res.ok) {
-    await res.body?.cancel();
-    throw new Error("Places API error");
-  }
-  const { places = [] } = await res.json();
+function textSearch(query: string, center: Coordinates, custom: boolean) {
+  return {
+    endpoint: "searchText" as const,
+    params: {
+      textQuery: query,
+      locationBias: { circle: { center, radius: RADIUS_METERS } },
+      ...(custom ? { openNow: true } : {}),
+    },
+  };
+}
+
+const readPlaces: Reader<GooglePlace[]> = async (res) => {
+  if (!res.ok) throw new Error("Places API error");
+  const { places = [] } = await res.json() ?? {};
   if (!Array.isArray(places)) throw new Error("Invalid Places API response");
-  return places;
-}
-
-function pickAllReviews(
-  reviews: unknown,
-  category: string,
-  max = 5,
-): Array<{ text: string; author: string }> {
-  if (!Array.isArray(reviews)) return [];
-  return reviews
-    .filter((r) => {
-      const text: string = r?.text?.text ?? "";
-      return reviewIsRelevant(text, category) && wordCount(text) <= 60;
-    })
-    .slice(0, max)
-    .map((r) => ({
-      text: r?.text?.text ?? "",
-      author: r?.authorAttribution?.displayName ?? "",
-    }));
-}
-
-function jsonError(message: string, status: number) {
-  return new Response(JSON.stringify({ error: message }), {
-    status,
-    headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
-  });
-}
+  return { outcome: places.length ? "success" : "empty", value: places };
+};
 
 async function logUsageEvent(
   deps: Dependencies,
@@ -334,6 +315,8 @@ async function logUsageEvent(
           Prefer: "return=minimal",
         },
         body: JSON.stringify({ category, result_count: resultCount }),
+        signal: AbortSignal.timeout(5000),
+        redirect: "error",
       },
     );
     await res.body?.cancel();
