@@ -311,46 +311,45 @@ struct SavedSpotsView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if savedSpots.spots.isEmpty {
-                    Text("Tap the heart on any spot to keep it here.")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Color.textMuted)
-                        .frame(minHeight: 44)
+            ZStack(alignment: .topTrailing) {
+                Color.bg.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    // Same header as Search near and Find a spot.
+                    Text("SAVED SPOTS")
+                        .font(.system(size: 11, weight: .black))
+                        .tracking(3)
+                        .foregroundStyle(Category.bec.accentColor)
+                        .padding(.top, 72)
+                        .padding(.bottom, 16)
+                    Text("Your spots,\nkept on this phone")
+                        .font(.custom("Cooper Black", size: 26))
+                        .foregroundStyle(Color.textMain)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
+
+                    if savedSpots.spots.isEmpty {
+                        Text("Tap the heart on any spot to keep it here.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.textMuted)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        Spacer(minLength: 0)
+                    } else {
+                        spotList
+                    }
                 }
-                ForEach(savedSpots.spots) { spot in
-                    NavigationLink(value: spot) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(spot.nickname)
-                                .font(.custom("Cooper Black", size: 18))
-                                .foregroundStyle(Color.textMain)
-                            Text("Saved \(spot.savedAt.formatted(.dateTime.month(.abbreviated).day()))")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Color.textMuted)
-                        }
-                        .frame(minHeight: 44, alignment: .leading)
-                    }
-                    .swipeActions {
-                        Button("Remove", role: .destructive) { savedSpots.remove(placeID: spot.placeID) }
-                        Button("Rename") { startRename(spot) }
-                    }
-                    .contextMenu {
-                        Button("Rename") { startRename(spot) }
-                        Button("Remove", role: .destructive) { savedSpots.remove(placeID: spot.placeID) }
-                    }
-                }
-                .listRowBackground(Color.drawerBg)
+
+                Button("Done", action: onClose)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.textMuted)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
             }
-            .scrollContentBackground(.hidden)
-            .background(Color.bg)
-            .navigationTitle("Saved spots")
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: SavedSpot.self) { spot in
                 SpotDetailView(source: .saved(spot), origin: origin, savedSpots: savedSpots)
-            }
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onClose)
-                }
             }
             .alert("Rename spot", isPresented: Binding(
                 get: { renaming != nil },
@@ -367,6 +366,36 @@ struct SavedSpotsView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var spotList: some View {
+        List {
+            ForEach(savedSpots.spots) { spot in
+                NavigationLink(value: spot) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(spot.nickname)
+                            .font(.custom("Cooper Black", size: 18))
+                            .foregroundStyle(Color.textMain)
+                        Text("Saved \(spot.savedAt.formatted(.dateTime.month(.abbreviated).day()))")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.textMuted)
+                    }
+                    .frame(minHeight: 44, alignment: .leading)
+                }
+                .swipeActions {
+                    Button("Remove", role: .destructive) { savedSpots.remove(placeID: spot.placeID) }
+                    Button("Rename") { startRename(spot) }
+                }
+                .contextMenu {
+                    Button("Rename") { startRename(spot) }
+                    Button("Remove", role: .destructive) { savedSpots.remove(placeID: spot.placeID) }
+                }
+            }
+            .listRowBackground(Color.bg)
+            .listRowSeparatorTint(Color.divider)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
     }
 
     private func startRename(_ spot: SavedSpot) {
