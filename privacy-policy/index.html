@@ -64,11 +64,15 @@
 
     <h3>Location</h3>
     <p>BEC requests access to your location while the app is in use. We send your coordinates to our server for place searches, maps and walking directions. The current search service counts results for the three built-in foods without including coordinates in those counts.</p>
-    <p>Location access is optional. If you deny or revoke permission, you can still use the app by entering an address or landmark manually. To re-enable GPS later, go to iPhone Settings → Privacy &amp; Security → Location Services → BEC.</p>
+    <p>Location access is optional. If you deny or revoke permission, you can still use the app by entering an address or landmark manually. A typed place is sent to our server and to Google to find its coordinates, and is kept on your phone only while the app is open. To re-enable GPS later, go to iPhone Settings → Privacy &amp; Security → Location Services → BEC.</p>
 
     <h3>Third-party services</h3>
     <p>Place search and walking directions are powered by Google APIs, accessed through a server-side proxy. Your location is passed to Google solely to fulfill these requests. Google's privacy policy applies: <a href="https://policies.google.com/privacy" target="_blank">policies.google.com/privacy</a>.</p>
-    <p>When you tap the map to navigate, you are handed off to Apple Maps or Google Maps. Their respective privacy policies apply at that point.</p>
+    <p>When you search for a shop by name, the name you type and your search location are sent through our server to Google. When you tap Walking directions or the map, you are handed off to Google Maps. Google's privacy policy applies at that point.</p>
+    <p>To stay within our budget, our server counts Google requests by type and day. These counts contain no coordinates, addresses, search text or device identifiers.</p>
+
+    <h3>Saved spots</h3>
+    <p>Spots you save stay on your phone: the place's Google ID, the nickname you give it and the date you saved it. They are not sent to our server or stored in an account. Opening a saved spot asks Google for its current hours. Deleting the app deletes your saved spots.</p>
 
     <h3>My foods</h3>
     <p>Your list of foods stays on your phone. When you add a food, BEC sends the name to our server. We may send unfamiliar names to OpenAI to identify the dish or cuisine. We also use OpenAI to draw and review food illustrations. These requests do not include your coordinates. Enter only a food name and leave out personal details.</p>
