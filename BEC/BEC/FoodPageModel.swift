@@ -299,3 +299,16 @@ final class FoodPageModel: ObservableObject {
         }
     }
 }
+
+#if DEBUG
+extension FoodPageModel {
+    /// Previews only: show fixed places without touching the network.
+    static func preview(_ category: Category, places: [Place], origin: Origin) -> FoodPageModel {
+        let model = FoodPageModel(category: category)
+        model.origin = origin
+        model.places = places
+        model.phase = places.isEmpty ? .empty : .loaded
+        return model
+    }
+}
+#endif

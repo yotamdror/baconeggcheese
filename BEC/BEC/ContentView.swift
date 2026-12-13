@@ -46,11 +46,19 @@ extension Category {
 
 struct ContentView: View {
     @StateObject private var locationManager = LocationManager()
+    @StateObject private var savedSpots = SavedSpotsStore()
     @AppStorage("hasSeenAbout") private var hasSeenAbout = false
     @AppStorage("hasSeenOutsideNYCWarning") private var hasSeenOutsideNYCWarning = false
-    // Set when the user picks a location by hand (Location Services unavailable).
-    @State private var manualLocation: CLLocation?
+    // Picked by hand, as a launch fallback or from "Search near". Session only.
+    @State private var manualOrigin: ManualOrigin?
+    // Bumped when switching between a typed place and the device, or picking a
+    // new place. Device moves add LocationManager.fixGeneration, published in the
+    // same update as the fix, so a page never sees a new place under an old id.
+    @State private var originGeneration = 0
+    // "Use my location" was tapped before a fix arrived. Switch when it does.
+    @State private var waitingForDevice = false
     @State private var showManualEntry = false
+    @State private var showLocationOff = false
 
     var body: some View {
         ZStack {
@@ -60,9 +68,9 @@ struct ContentView: View {
                     hasSeenAbout = true
                     locationManager.requestPermission()
                 })
-            } else if let manual = manualLocation {
-                // Manual location has no device heading — fall back to absolute bearings.
-                mainView(for: manual, heading: nil)
+            } else if let manualOrigin {
+                // A typed place has no device heading or compass.
+                mainView(for: .manual(manualOrigin, generation: originGeneration << 32), heading: nil)
             } else {
                 switch locationManager.authorizationStatus {
                 case .notDetermined:
@@ -74,7 +82,8 @@ struct ContentView: View {
                     noLocationView
                 default:
                     if let loc = locationManager.location {
-                        mainView(for: loc, heading: locationManager.heading)
+                        mainView(for: .device(loc, generation: originGeneration << 32 | locationManager.fixGeneration),
+                                 heading: locationManager.heading)
                     } else {
                         GPSWaitingView(onEnterManually: { showManualEntry = true })
                     }
@@ -82,21 +91,69 @@ struct ContentView: View {
             }
         }
         .animation(.default, value: locationManager.authorizationStatus)
+        .onChange(of: locationManager.location) {
+            // A fix while a typed place is in use changes nothing, unless
+            // "Use my location" is waiting for exactly this.
+            guard locationManager.location != nil, manualOrigin != nil, waitingForDevice else { return }
+            waitingForDevice = false
+            manualOrigin = nil
+            originGeneration += 1
+        }
         .fullScreenCover(isPresented: $showManualEntry) {
-            ManualLocationView(onPick: { loc in
-                manualLocation = loc
+            ManualLocationView(onPick: { pick in
+                pickOrigin(pick)
                 showManualEntry = false
             })
+        }
+        .alert("Location is off", isPresented: $showLocationOff) {
+            Button("Open Settings") { openSettings() }
+            Button("Keep this place", role: .cancel) {}
+        } message: {
+            Text("Turn on location for BEC in Settings, or keep searching near the place you picked.")
         }
     }
 
     @ViewBuilder
-    private func mainView(for loc: CLLocation, heading: CLLocationDirection?) -> some View {
-        if !hasSeenOutsideNYCWarning && !LocationManager.isInNYC(loc) {
+    private func mainView(for origin: Origin, heading: CLLocationDirection?) -> some View {
+        // Region checks only ever run on a device fix, never on Google coordinates.
+        if origin.usesDeviceGeometry && !hasSeenOutsideNYCWarning && !LocationManager.isInNYC(origin.location) {
             OutsideNYCView(onContinue: { hasSeenOutsideNYCWarning = true })
         } else {
-            MainView(userLocation: loc, heading: heading)
+            MainView(origin: origin, heading: heading, savedSpots: savedSpots,
+                     onPickOrigin: pickOrigin, onUseMyLocation: useMyLocation)
         }
+    }
+
+    private func pickOrigin(_ pick: ManualOrigin) {
+        waitingForDevice = false
+        // Same place again: keep the answer on screen, no new search.
+        if let current = manualOrigin, current.isSamePlace(as: pick) { return }
+        manualOrigin = pick
+        originGeneration += 1
+    }
+
+    private func useMyLocation() {
+        switch locationManager.authorizationStatus {
+        case .denied, .restricted:
+            showLocationOff = true
+        case .notDetermined:
+            waitingForDevice = true
+            locationManager.requestPermission()
+        default:
+            if locationManager.location != nil {
+                waitingForDevice = false
+                manualOrigin = nil
+                originGeneration += 1
+            } else {
+                // Keep the typed place until a real fix arrives.
+                waitingForDevice = true
+            }
+        }
+    }
+
+    private func openSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     // Shown when location is denied/restricted — Settings as primary, manual entry as fallback.
@@ -114,10 +171,7 @@ struct ContentView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 40)
             Spacer()
-            Button(action: {
-                guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-                UIApplication.shared.open(url)
-            }) {
+            Button(action: openSettings) {
                 Text("OPEN SETTINGS")
                     .font(.system(.subheadline, weight: .black))
                     .tracking(2)
@@ -199,13 +253,33 @@ struct PermissionView: View {
     }
 }
 
+
 // MARK: - Main
 
+private enum MainSheet: String, Identifiable {
+    case foods, searchNear, findSpot, savedSpots
+    var id: String { rawValue }
+}
+
+/// Everything the drawer can open. One sheet at a time, always dismissable.
+struct DrawerActions {
+    var manageFoods: () -> Void = {}
+    var searchNear: () -> Void = {}
+    var useMyLocation: () -> Void = {}
+    var findSpot: () -> Void = {}
+    var savedSpots: () -> Void = {}
+}
+
 struct MainView: View {
-    let userLocation: CLLocation
+    let origin: Origin
     let heading: CLLocationDirection?
+    @ObservedObject var savedSpots: SavedSpotsStore
+    var onPickOrigin: (ManualOrigin) -> Void = { _ in }
+    var onUseMyLocation: () -> Void = {}
     @StateObject private var menu = FoodMenu()
-    @State private var showFoods = false
+    @State private var sheet: MainSheet?
+    // The first page searches at once; after a swipe, pages wait to settle.
+    @State private var hasSwiped = false
     #if DEBUG
     @State private var showDebugSheet = false
     @State private var screenSnapshots: [Category: ScreenSnapshot] = [:]
@@ -222,15 +296,17 @@ struct MainView: View {
                 ForEach(menu.tabs, id: \.self) { tab in
                     CategoryPageView(
                         category: tab.category,
-                        userLocation: userLocation,
+                        origin: origin,
                         heading: heading,
+                        savedSpots: savedSpots,
                         onSnapshot: { snap in
                             #if DEBUG
                             screenSnapshots[tab.category] = snap
                             #endif
                         },
                         isActive: !tab.wraps && menu.selected == tab,
-                        onManageFoods: { showFoods = true }
+                        settleDelay: hasSwiped ? FoodPageModel.swipeDelay : .zero,
+                        actions: drawerActions
                     )
                     .tag(tab)
                 }
@@ -238,6 +314,7 @@ struct MainView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
             .onChange(of: menu.selected) {
+                hasSwiped = true
                 guard menu.selected.wraps else { return }
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) { menu.select(menu.selected.category) }
@@ -260,16 +337,44 @@ struct MainView: View {
             .padding(.top, 2)
         }
         .background(Color.bg)
-        .sheet(isPresented: $showFoods) { MyFoodsView(menu: menu) }
+        .sheet(item: $sheet) { sheet in
+            sheetContent(sheet)
+        }
         #if DEBUG
         .sheet(isPresented: $showDebugSheet) {
-            DebugSheetView(userLocation: userLocation, heading: heading, snapshot: screenSnapshots[menu.selected.category])
+            DebugSheetView(origin: origin, heading: heading, snapshot: screenSnapshots[menu.selected.category])
         }
         #endif
     }
 
+    private var drawerActions: DrawerActions {
+        DrawerActions(
+            manageFoods: { sheet = .foods },
+            searchNear: { sheet = .searchNear },
+            useMyLocation: onUseMyLocation,
+            findSpot: { sheet = .findSpot },
+            savedSpots: { sheet = .savedSpots }
+        )
+    }
 
+    @ViewBuilder
+    private func sheetContent(_ kind: MainSheet) -> some View {
+        switch kind {
+        case .foods:
+            MyFoodsView(menu: menu)
+        case .searchNear:
+            ManualLocationView(mode: .near, onPick: { pick in
+                sheet = nil
+                onPickOrigin(pick)
+            }, onCancel: { sheet = nil })
+        case .findSpot:
+            SpotSearchView(origin: origin, savedSpots: savedSpots, onClose: { sheet = nil })
+        case .savedSpots:
+            SavedSpotsView(origin: origin, savedSpots: savedSpots, onClose: { sheet = nil })
+        }
+    }
 }
+
 
 // MARK: - Star Rating
 
@@ -321,87 +426,36 @@ struct ArrowView: View {
 
 // MARK: - Mini Map
 
+/// Shows the tile the page model loaded. Never fetches on its own. Fit, not
+/// fill, and no fades on top, so Google's logo and credits stay visible.
 struct MiniMapView: View {
-    let place: Place
-    let userLocation: CLLocation
-    let category: Category
+    let preview: FoodPageModel.PreviewState
 
-    @State private var mapImage: UIImage?
+    private var image: UIImage? {
+        if case .ready(let image) = preview { return image }
+        return nil
+    }
 
-    private var accentColor: Color { category.accentColor }
-    private var walkMins: Int { place.walkingMinutes(from: userLocation) }
-    private var cardinal: String { place.cardinalDirection(from: userLocation) }
+    private var isLoading: Bool {
+        if case .loading = preview { return true }
+        return false
+    }
 
     var body: some View {
         ZStack {
-            if let image = mapImage {
+            // Basemap colour while loading. No invented route line.
+            Color(red: 13/255, green: 15/255, blue: 20/255)
+            if let image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
-            } else {
-                placeholder
+                    .scaledToFit()
+            } else if isLoading {
+                ProgressView().tint(Color.textMuted)
             }
-
-            // Gradient fades (match drawer bg)
-            VStack(spacing: 0) {
-                LinearGradient(colors: [Color.drawerBg, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 36)
-                Spacer()
-                LinearGradient(colors: [.clear, Color.drawerBg], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 36)
-            }
-
         }
-        .frame(height: 130)
+        .aspectRatio(342.0 / 130.0, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.07), lineWidth: 1))
-        .task(id: place.id) { await fetchMap() }
-    }
-
-    // Canvas placeholder shown while the real tile loads
-    private var placeholder: some View {
-        Canvas { ctx, size in
-            let basemap = Color(red: 13/255, green: 15/255, blue: 20/255)
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(basemap))
-
-            let streetColor = Color(red: 28/255, green: 33/255, blue: 48/255)
-            for y in stride(from: CGFloat(18), through: size.height, by: 34) {
-                var p = Path(); p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: size.width, y: y))
-                ctx.stroke(p, with: .color(streetColor), lineWidth: 1.5)
-            }
-            for x in stride(from: CGFloat(28), through: size.width, by: 44) {
-                var p = Path(); p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: size.height))
-                ctx.stroke(p, with: .color(streetColor), lineWidth: 1.5)
-            }
-            var route = Path()
-            route.move(to: CGPoint(x: size.width * 0.83, y: size.height * 0.78))
-            route.addCurve(
-                to: CGPoint(x: size.width * 0.50, y: size.height * 0.50),
-                control1: CGPoint(x: size.width * 0.83, y: size.height * 0.54),
-                control2: CGPoint(x: size.width * 0.64, y: size.height * 0.50)
-            )
-            ctx.stroke(route, with: .color(accentColor), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-        }
-    }
-
-    private func fetchMap() async {
-        let url = URL(string: "https://zpstulodssnymskvjuya.supabase.co/functions/v1/maps-proxy")!
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "originLat": userLocation.coordinate.latitude,
-            "originLng": userLocation.coordinate.longitude,
-            "destLat":   place.location.latitude,
-            "destLng":   place.location.longitude,
-            "colorHex":  category.accentHex,
-        ])
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let image = UIImage(data: data) else { return }
-
-        await MainActor.run { mapImage = image }
     }
 }
 
@@ -409,47 +463,67 @@ struct MiniMapView: View {
 
 struct CategoryPageView: View {
     let category: Category
-    let userLocation: CLLocation
+    let origin: Origin
     let heading: CLLocationDirection?
+    @ObservedObject var savedSpots: SavedSpotsStore
     let onSnapshot: (ScreenSnapshot) -> Void
     var isActive = true
-    var onManageFoods: () -> Void = {}
+    var settleDelay: Duration = .zero
+    var actions = DrawerActions()
 
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var model: FoodPageModel
     @State private var artwork: UIImage?
-    @State private var places: [Place] = []
-    @State private var isLoading = true
-    @State private var failed = false
-    @State private var retry = 0
-    @State private var lastSearch: String?
-    @State private var lastSearchTime = Date.distantPast
-    @State private var isLoadingDirections = false
-    @State private var directionsResult: DirectionsResult?
-    @State private var selectedPlace: Place?
     @State private var drawerOpen = false
+    @State private var clock = Date()
 
-    private var currentPlace: Place? { selectedPlace ?? places.first }
+    init(category: Category, origin: Origin, heading: CLLocationDirection?,
+         savedSpots: SavedSpotsStore, onSnapshot: @escaping (ScreenSnapshot) -> Void,
+         isActive: Bool = true, settleDelay: Duration = .zero,
+         actions: DrawerActions = DrawerActions(), model: FoodPageModel? = nil) {
+        self.category = category
+        self.origin = origin
+        self.heading = heading
+        _savedSpots = ObservedObject(wrappedValue: savedSpots)
+        self.onSnapshot = onSnapshot
+        self.isActive = isActive
+        self.settleDelay = settleDelay
+        self.actions = actions
+        _model = StateObject(wrappedValue: model ?? FoodPageModel(category: category))
+    }
 
     private let peekH: CGFloat = 96
     private var accentColor: Color { category.accentColor }
 
-    private var searchID: String? {
+    // Heading, art polls, redraws and wrapper tabs never change this id.
+    private var activationID: String? {
         guard isActive, scenePhase == .active else { return nil }
-        let origin = String(format: "%.3f,%.3f", userLocation.coordinate.latitude, userLocation.coordinate.longitude)
-        return "\(category.key):\(origin):\(retry)"
+        return "\(origin.generation):\(model.retry)"
+    }
+
+    // A tile exists only for the visible page with its drawer open.
+    private var previewID: String? {
+        guard isActive, scenePhase == .active, drawerOpen,
+              let place = model.current, let modelOrigin = model.origin else { return nil }
+        return "\(modelOrigin.generation):\(place.id)"
+    }
+
+    private var isFailed: Bool {
+        if case .failed = model.phase { return true }
+        return false
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             accentColor.ignoresSafeArea()
 
-            if isLoading {
+            if model.phase == .loading {
                 loadingView
                     .padding(.bottom, peekH)
                 skeletonDrawer
                     .transition(.identity)
-            } else if let closest = currentPlace {
-                loadedView(closest)
+            } else if let closest = model.current, let modelOrigin = model.origin {
+                loadedView(closest, from: modelOrigin)
                     .padding(.bottom, peekH)
                     .contentShape(Rectangle())
                     .onTapGesture { if drawerOpen { drawerOpen = false } }
@@ -457,32 +531,36 @@ struct CategoryPageView: View {
                 DrawerView(
                     isOpen: $drawerOpen,
                     place: closest,
-                    allPlaces: places,
-                    userLocation: userLocation,
+                    allPlaces: model.places,
+                    origin: modelOrigin,
                     category: category,
                     accentColor: accentColor,
-                    directionsResult: directionsResult,
-                    onSelectPlace: selectPlace,
-                    onManageFoods: {
-                        drawerOpen = false
-                        onManageFoods()
-                    }
+                    walk: model.walk(to: closest),
+                    route: model.routeResult(for: closest),
+                    preview: model.preview,
+                    isSaved: savedSpots.contains(placeID: closest.id),
+                    onToggleSave: { savedSpots.toggle(placeID: closest.id, food: category) },
+                    onSelectPlace: { model.select($0) },
+                    actions: closingDrawer(actions)
                 )
                 .id("\(category.id)-\(closest.id)")
                 .transition(.identity)
-                .onChange(of: currentPlace?.id) { drawerOpen = false }
             } else {
                 noResultsView
                     .padding(.bottom, peekH)
-                EmptyDrawerView(category: category, accentColor: accentColor, failed: failed, onManageFoods: onManageFoods)
+                EmptyDrawerView(category: category, accentColor: accentColor, origin: origin,
+                                failed: isFailed, actions: actions)
                     .transition(.identity)
             }
         }
-        .task(id: searchID) {
-            // Keep fast swipes cheap, but don't keep yesterday's opening hours
-            // when someone brings the app back at the same location.
-            guard let searchID, lastSearch != searchID || Date().timeIntervalSince(lastSearchTime) > 60 else { return }
-            await load(searchID)
+        .animation(.spring(response: 0.42, dampingFraction: 0.75), value: model.phase)
+        .task(id: activationID) {
+            guard activationID != nil else { return }
+            await model.activate(origin: origin, delay: settleDelay)
+        }
+        .task(id: previewID) {
+            guard previewID != nil else { return }
+            await model.loadPreview(colorHex: category.accentHex)
         }
         .task(id: isActive && scenePhase == .active) {
             guard isActive, scenePhase == .active, category.iconName == nil else { return }
@@ -494,12 +572,35 @@ struct CategoryPageView: View {
                 // Keep any previously loaded drawing during a temporary outage.
             }
         }
-        .onChange(of: currentPlace?.id) { fireSnapshot() }
-        .onChange(of: directionsResult?.durationMinutes) { fireSnapshot() }
+        .task(id: model.retryAvailableAt) {
+            // Re-enable "Try again" once a 429's Retry-After has passed.
+            guard let until = model.retryAvailableAt else { return }
+            let wait = until.timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            clock = Date()
+        }
+        .onChange(of: model.current?.id) {
+            drawerOpen = false
+            fireSnapshot()
+        }
+        .onChange(of: model.route) { fireSnapshot() }
+        .onChange(of: origin.generation) { drawerOpen = false }
     }
 
-    private func displayBearing(for place: Place) -> Double {
-        let absolute = place.bearing(from: userLocation)
+    /// Picking something from the drawer closes it first.
+    private func closingDrawer(_ actions: DrawerActions) -> DrawerActions {
+        let close = { drawerOpen = false }
+        return DrawerActions(
+            manageFoods: { close(); actions.manageFoods() },
+            searchNear: { close(); actions.searchNear() },
+            useMyLocation: { close(); actions.useMyLocation() },
+            findSpot: { close(); actions.findSpot() },
+            savedSpots: { close(); actions.savedSpots() }
+        )
+    }
+
+    private func displayBearing(for place: Place, from origin: Origin) -> Double {
+        let absolute = place.bearing(from: origin.location)
         guard let h = heading else { return absolute }
         return (absolute - h + 360).truncatingRemainder(dividingBy: 360)
     }
@@ -525,20 +626,15 @@ struct CategoryPageView: View {
         .accessibilityLabel(category.label)
     }
 
+    private func status(for place: Place) -> String {
+        let s = place.isOpen ? "OPEN" : "CLOSED"
+        if let label = place.hoursLabel { return "\(s) · \(label)" }
+        return s
+    }
+
     @ViewBuilder
-    private func loadedView(_ place: Place) -> some View {
-        let inManhattan = LocationManager.isInManhattan(userLocation)
-        let mins: Int? = {
-            if !inManhattan { return place.walkingMinutes(from: userLocation) }
-            if isLoadingDirections { return nil }
-            return directionsResult?.durationMinutes ?? place.walkingMinutes(from: userLocation)
-        }()
-        let direction = place.cardinalDirection(from: userLocation).uppercased()
-        let status: String = {
-            let s = place.isOpen ? "OPEN" : "CLOSED"
-            if let label = place.hoursLabel { return "\(s) · \(label)" }
-            return s
-        }()
+    private func loadedView(_ place: Place, from origin: Origin) -> some View {
+        let walk = model.walk(to: place)
 
         VStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -549,7 +645,7 @@ struct CategoryPageView: View {
             Spacer(minLength: 0)
 
             // Walk time — owns the screen
-            Text(mins.map { "\($0)" } ?? "–")
+            Text("\(walk.minutes)")
                 .font(.custom("Cooper Black", size: 148))
                 .foregroundStyle(category.onAccentColor)
                 .kerning(-6)
@@ -557,22 +653,39 @@ struct CategoryPageView: View {
                 .minimumScaleFactor(0.5)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .multilineTextAlignment(.center)
+                .contentTransition(.numericText())
+                .animation(.snappy, value: walk.minutes)
 
-            Text("MIN WALK")
+            // An estimate says so until a real walking route replaces it.
+            Text(walk.approximate ? "MIN WALK · ROUGHLY" : "MIN WALK")
                 .font(.system(size: 11, weight: .black))
                 .tracking(6)
                 .foregroundStyle(category.onAccentColor.opacity(0.55))
                 .padding(.top, 4)
+                .accessibilityLabel(walk.approximate ? "minute walk, roughly" : "minute walk")
 
-            // Arrow + direction centered together
-            HStack(spacing: 12) {
-                ArrowView(bearing: displayBearing(for: place), color: category.onAccentColor)
-                Text(direction)
-                    .font(.custom("Cooper Black", size: 32))
-                    .tracking(3)
+            if let manual = origin.manual {
+                // Never point the phone as if it were standing at a typed place.
+                Text("FROM \(manual.label.uppercased())")
+                    .font(.custom("Cooper Black", size: 24))
+                    .tracking(2)
                     .foregroundStyle(category.onAccentColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, 32)
+                    .frame(height: 64)
+                    .padding(.top, 10)
+            } else {
+                // Arrow + direction centered together
+                HStack(spacing: 12) {
+                    ArrowView(bearing: displayBearing(for: place, from: origin), color: category.onAccentColor)
+                    Text(place.cardinalDirection(from: origin.location).uppercased())
+                        .font(.custom("Cooper Black", size: 32))
+                        .tracking(3)
+                        .foregroundStyle(category.onAccentColor)
+                }
+                .padding(.top, 10)
             }
-            .padding(.top, 10)
 
             Spacer(minLength: 0)
 
@@ -584,7 +697,7 @@ struct CategoryPageView: View {
                     .foregroundStyle(category.onAccentColor.opacity(0.85))
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                Text(status)
+                Text(status(for: place))
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(2.5)
                     .foregroundStyle(place.isOpen ? category.onAccentColor.opacity(0.6) : category.onAccentColor.opacity(0.35))
@@ -668,7 +781,9 @@ struct CategoryPageView: View {
     }
 
     private var noResultsView: some View {
-        VStack(spacing: 0) {
+        let throttled = isThrottled
+        let coolingDown = (model.retryAvailableAt ?? .distantPast) > clock
+        return VStack(spacing: 0) {
             Spacer(minLength: 0)
 
             // Food icon — dimmed to signal nothing's open right now
@@ -680,21 +795,23 @@ struct CategoryPageView: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 10) {
-                Text(failed ? "COULDN’T CHECK" : "NOTHING OPEN")
+                Text(isFailed ? "COULDN’T CHECK" : "NOTHING OPEN")
                     .font(.custom("Cooper Black", size: 40))
                     .tracking(1)
                     .foregroundStyle(category.onAccentColor)
                     .multilineTextAlignment(.center)
-                if failed {
-                    Button("Try again") { retry += 1 }
+                Text(isFailed
+                     ? (throttled ? "Lots of lookups right now. Try again in a bit." : Category.searchFailedText)
+                     : category.noResultsText)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(category.onAccentColor.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 48)
+                if isFailed {
+                    Button("Try again") { model.retrySearch() }
                         .foregroundStyle(category.onAccentColor)
                         .buttonStyle(.bordered)
-                } else {
-                    Text(category.noResultsText)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(category.onAccentColor.opacity(0.55))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 48)
+                        .disabled(coolingDown)
                 }
             }
 
@@ -704,61 +821,20 @@ struct CategoryPageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var isThrottled: Bool {
+        if case .failed(.throttled) = model.phase { return true }
+        return false
+    }
+
     private func fireSnapshot() {
-        guard let place = currentPlace else { return }
-        let mins = directionsResult?.durationMinutes ?? place.walkingMinutes(from: userLocation)
-        let direction = place.cardinalDirection(from: userLocation).uppercased()
-        let status: String = {
-            let s = place.isOpen ? "OPEN" : "CLOSED"
-            if let label = place.hoursLabel { return "\(s) · \(label)" }
-            return s
-        }()
-        onSnapshot(ScreenSnapshot(placeName: place.name.uppercased(), walkMins: mins, direction: direction, status: status))
-    }
-
-    private func selectPlace(_ place: Place) {
-        selectedPlace = place
-        drawerOpen = false
-        directionsResult = nil
-        isLoadingDirections = true
-        Task {
-            let result = await DirectionsService.fetch(origin: userLocation, destination: place)
-            await MainActor.run {
-                guard selectedPlace?.id == place.id else { return }
-                directionsResult = result
-                isLoadingDirections = false
-            }
-        }
-    }
-
-    private func load(_ id: String) async {
-        lastSearch = nil
-        isLoading = true
-        failed = false
-        drawerOpen = false
-        isLoadingDirections = false
-        directionsResult = nil
-        selectedPlace = nil
-        do {
-            let result = try await PlacesService.fetch(category: category, location: userLocation)
-            try Task.checkCancellation()
-            if let closest = result.first {
-                let directions = await DirectionsService.fetch(origin: userLocation, destination: closest)
-                try Task.checkCancellation()
-                directionsResult = directions
-            }
-            places = result
-            lastSearch = id
-            lastSearchTime = Date()
-        } catch {
-            guard !Task.isCancelled else { return }
-            places = []
-            failed = true
-        }
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.75)) {
-            isLoading = false
-        }
-        fireSnapshot()
+        guard let place = model.current, let origin = model.origin else { return }
+        let walk = model.walk(to: place)
+        let direction = origin.manual.map { "FROM \($0.label.uppercased())" }
+            ?? place.cardinalDirection(from: origin.location).uppercased()
+        onSnapshot(ScreenSnapshot(placeName: place.name.uppercased(), walkMins: walk.minutes,
+                                  direction: direction, status: status(for: place),
+                                  approximate: walk.approximate,
+                                  origin: origin.manual.map { "manual · \($0.label)" } ?? "device"))
     }
 }
 
@@ -768,19 +844,22 @@ struct DrawerView: View {
     @Binding var isOpen: Bool
     let place: Place
     let allPlaces: [Place]
-    let userLocation: CLLocation
+    let origin: Origin
     let category: Category
     let accentColor: Color
-    let directionsResult: DirectionsResult?
+    let walk: (minutes: Int, approximate: Bool)
+    let route: DirectionsResult?
+    let preview: FoodPageModel.PreviewState
+    let isSaved: Bool
+    let onToggleSave: () -> Void
     let onSelectPlace: (Place) -> Void
-    let onManageFoods: () -> Void
+    let actions: DrawerActions
 
     private let peekH:   CGFloat = 96
     private let drawerH: CGFloat = 510
     private var closedY: CGFloat { drawerH - peekH }
 
     @State private var targetOffset: CGFloat
-    @State private var reviewPage = 0
     @State private var showAbout = false
     @State private var showFeedback = false
 
@@ -788,24 +867,37 @@ struct DrawerView: View {
         isOpen: Binding<Bool>,
         place: Place,
         allPlaces: [Place],
-        userLocation: CLLocation,
+        origin: Origin,
         category: Category,
         accentColor: Color,
-        directionsResult: DirectionsResult?,
+        walk: (minutes: Int, approximate: Bool),
+        route: DirectionsResult? = nil,
+        preview: FoodPageModel.PreviewState = .idle,
+        isSaved: Bool = false,
+        onToggleSave: @escaping () -> Void = {},
         onSelectPlace: @escaping (Place) -> Void,
-        onManageFoods: @escaping () -> Void = {},
+        actions: DrawerActions = DrawerActions(),
         startFullyOpen: Bool = false
     ) {
         _isOpen = isOpen
         self.place = place
         self.allPlaces = allPlaces
-        self.userLocation = userLocation
+        self.origin = origin
         self.category = category
         self.accentColor = accentColor
-        self.directionsResult = directionsResult
+        self.walk = walk
+        self.route = route
+        self.preview = preview
+        self.isSaved = isSaved
+        self.onToggleSave = onToggleSave
         self.onSelectPlace = onSelectPlace
-        self.onManageFoods = onManageFoods
+        self.actions = actions
         _targetOffset = State(initialValue: startFullyOpen ? 0 : 510 - 96)
+    }
+
+    private var previewUnavailable: Bool {
+        if case .unavailable = preview { return true }
+        return false
     }
 
     var body: some View {
@@ -817,14 +909,18 @@ struct DrawerView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 6)
 
-            // Peek row
+            // Peek row. Google's text credit sits with the place it describes.
             Button(action: toggle) {
-                HStack {
+                HStack(spacing: 10) {
                     Text(place.formattedAddress ?? "")
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(Color.textMuted)
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 4)
+                    Text("Google Maps")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.textMuted.opacity(0.7))
+                        .fixedSize()
                     Text("▲")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.textMuted.opacity(0.4))
@@ -888,19 +984,24 @@ struct DrawerView: View {
         )
     }
 
+    /// "two blocks downtown" for a routed device walk in Manhattan, otherwise
+    /// minutes. A typed origin never gets grid blocks or a compass word.
+    private var routeLabel: String {
+        let minutes = walk.approximate ? "About \(walk.minutes)" : "\(walk.minutes)"
+        if let manual = origin.manual {
+            return "\(minutes) min walk from \(manual.label)"
+        }
+        if FeatureFlags.blockCalculator, LocationManager.isInManhattan(origin.location),
+           let description = route?.blockDescription, !description.isEmpty {
+            return description
+        }
+        return "\(minutes) min walk · \(place.cardinalDirection(from: origin.location))"
+    }
+
     @ViewBuilder
     private var expandedContent: some View {
         // Directions label
-        Text({
-            let inManhattan = LocationManager.isInManhattan(userLocation)
-            let mins = (inManhattan ? directionsResult?.durationMinutes : nil) ?? place.walkingMinutes(from: userLocation)
-            let fallback = "\(mins) min walk · \(place.cardinalDirection(from: userLocation))"
-            if FeatureFlags.blockCalculator && inManhattan,
-               let desc = directionsResult?.blockDescription, !desc.isEmpty {
-                return desc
-            }
-            return fallback
-        }())
+        Text(routeLabel)
             .font(.custom("Cooper Black", size: 18))
             .tracking(0.5)
             .foregroundStyle(accentColor)
@@ -908,67 +1009,69 @@ struct DrawerView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-        // Mini map — tap to navigate
-        Button(action: navigate) {
-            MiniMapView(
-                place: place,
-                userLocation: userLocation,
-                category: category
-            )
-            .padding(.horizontal, 24)
-        }
-        .buttonStyle(.plain)
-        .padding(.bottom, 8)
-
-        ManageFoodsButton(action: onManageFoods)
-
-        // FEATURE FLAG: reviews hidden — set to true to re-enable
-        let reviewsEnabled = false
-        if reviewsEnabled {
-            let allReviews = place.reviews ?? (place.highlightedReview.map { [$0] } ?? [])
-            if !allReviews.isEmpty {
-                sectionHeader("Word on the street")
-
-                let review = allReviews[min(reviewPage, allReviews.count - 1)]
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("\u{201C}\(review.text)\u{201D}")
-                        .font(.system(size: 13).italic())
-                        .foregroundStyle(Color.textMuted)
-                        .lineSpacing(4)
-                    Text("— \(review.author.uppercased())")
-                        .font(.system(size: 10, weight: .regular))
-                        .tracking(2)
-                        .foregroundStyle(Color.textDim)
-
-                    if allReviews.count > 1 {
-                        HStack(spacing: 5) {
-                            ForEach(0..<allReviews.count, id: \.self) { i in
-                                Circle()
-                                    .fill(i == reviewPage ? accentColor : Color.textDim)
-                                    .frame(width: 4, height: 4)
-                            }
-                        }
-                        .padding(.top, 6)
-                    }
+        // Walking warnings travel with the route they describe.
+        if let route, !route.warnings.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(route.warnings, id: \.self) { warning in
+                    Text(warning)
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 20)
-                .gesture(
-                    DragGesture(minimumDistance: 20)
-                        .onEnded { value in
-                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                if value.translation.width < 0 {
-                                    reviewPage = min(reviewPage + 1, allReviews.count - 1)
-                                } else {
-                                    reviewPage = max(reviewPage - 1, 0)
-                                }
-                            }
-                        }
-                )
-                .onChange(of: place.id) { reviewPage = 0 }
             }
+            .font(.system(size: 11))
+            .foregroundStyle(Color.textMuted)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 10)
         }
+
+        // Mini map — tap to navigate. The page loads it only while this drawer is open.
+        if !previewUnavailable {
+            Button(action: navigate) {
+                MiniMapView(preview: preview)
+                    .padding(.horizontal, 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Walking directions in Google Maps")
+            .padding(.bottom, 6)
+        }
+
+        if let route, !route.copyrights.isEmpty {
+            Text(route.copyrights)
+                .font(.system(size: 9))
+                .foregroundStyle(Color.textMuted.opacity(0.8))
+                .padding(.horizontal, 24)
+                .padding(.bottom, 4)
+        }
+
+        // Place actions: walking directions and the save heart.
+        HStack(spacing: 12) {
+            Button(action: navigate) {
+                HStack(spacing: 8) {
+                    Image(systemName: "figure.walk")
+                    Text("Walking directions")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(Color.textMain)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            SaveHeart(isSaved: isSaved, color: accentColor, action: onToggleSave)
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
+
+        if let credits = place.attributions, !credits.isEmpty {
+            GoogleAttribution(credits: credits)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 6)
+        }
+
+        Color.divider.frame(height: 1)
+        OriginRows(origin: origin, actions: actions)
+        DrawerRow(icon: "magnifyingglass", title: "Find a spot",
+                  hint: "Search for a shop by name", action: actions.findSpot)
+        DrawerRow(icon: "heart", title: "Saved spots", action: actions.savedSpots)
+        ManageFoodsButton(action: actions.manageFoods)
 
         // Inline more options
         let otherPlaces = allPlaces.filter { $0.id != place.id }.prefix(4)
@@ -993,7 +1096,7 @@ struct DrawerView: View {
                             }
                         }
                         Spacer()
-                        Text("\(other.walkingMinutes(from: userLocation))")
+                        Text("\(other.walkingMinutes(from: origin.location))")
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(accentColor)
                             .kerning(-1)
@@ -1086,29 +1189,39 @@ struct DrawerView: View {
         isOpen.toggle()
     }
 
+    // Google Maps URL with the place ID. No key, no extra Directions request.
     private func navigate() {
-        let lat = place.location.latitude
-        let lng = place.location.longitude
-        let q = place.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        let googleURL = URL(string: "comgooglemaps://?q=\(q)&center=\(lat),\(lng)")!
-        let appleURL  = URL(string: "maps://?ll=\(lat),\(lng)&q=\(q)")!
-        if UIApplication.shared.canOpenURL(googleURL) {
-            UIApplication.shared.open(googleURL)
-        } else {
-            UIApplication.shared.open(appleURL)
-        }
+        guard let url = GoogleMapsLink.walking(
+            destinationName: place.name,
+            latitude: place.location.latitude,
+            longitude: place.location.longitude,
+            placeID: place.id,
+            origin: origin.manual
+        ) else { return }
+        UIApplication.shared.open(url)
     }
 }
 
-
-private struct ManageFoodsButton: View {
+/// A plain drawer row: icon, label, optional value, chevron. 48 pt tall.
+private struct DrawerRow: View {
+    let icon: String
+    let title: String
+    var value: String?
+    var hint: String?
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: "fork.knife")
-                Text("My foods").font(.system(size: 14, weight: .semibold))
+                Image(systemName: icon)
+                    .frame(width: 18)
+                Text(title).font(.system(size: 14, weight: .semibold))
+                if let value {
+                    Text("· \(value)")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Color.textMuted)
+                        .lineLimit(1)
+                }
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption)
             }
@@ -1118,7 +1231,29 @@ private struct ManageFoodsButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Choose, add or remove a food")
+        .accessibilityHint(hint ?? "")
+    }
+}
+
+/// "Near · Me", or "Near · Union Square" with a way back to the device.
+private struct OriginRows: View {
+    let origin: Origin
+    let actions: DrawerActions
+
+    var body: some View {
+        DrawerRow(icon: "location", title: "Near", value: origin.manual?.label ?? "Me",
+                  hint: "Search from somewhere else", action: actions.searchNear)
+        if origin.isManual {
+            DrawerRow(icon: "location.fill", title: "Use my location", action: actions.useMyLocation)
+        }
+    }
+}
+
+private struct ManageFoodsButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        DrawerRow(icon: "fork.knife", title: "My foods", hint: "Choose, add or remove a food", action: action)
     }
 }
 
@@ -1127,8 +1262,9 @@ private struct ManageFoodsButton: View {
 private struct EmptyDrawerView: View {
     let category: Category
     let accentColor: Color
+    let origin: Origin
     let failed: Bool
-    let onManageFoods: () -> Void
+    let actions: DrawerActions
 
     private let peekH:   CGFloat = 96
     private let drawerH: CGFloat = 510
@@ -1166,11 +1302,15 @@ private struct EmptyDrawerView: View {
 
             Color.divider.frame(height: 1)
 
-            // Expanded content
+            // Expanded content: the same quiet rows as a full drawer.
             VStack(spacing: 0) {
+                OriginRows(origin: origin, actions: closing(actions))
+                DrawerRow(icon: "magnifyingglass", title: "Find a spot",
+                          hint: "Search for a shop by name", action: { close(); actions.findSpot() })
+                DrawerRow(icon: "heart", title: "Saved spots", action: { close(); actions.savedSpots() })
                 ManageFoodsButton {
                     close()
-                    onManageFoods()
+                    actions.manageFoods()
                 }
                 Spacer()
                 Text(failed ? "We couldn’t check. Try again in a minute." :
@@ -1202,6 +1342,13 @@ private struct EmptyDrawerView: View {
         .buttonStyle(.plain)
     }
 
+    private func closing(_ actions: DrawerActions) -> DrawerActions {
+        var copy = actions
+        copy.searchNear = { close(); actions.searchNear() }
+        copy.useMyLocation = { close(); actions.useMyLocation() }
+        return copy
+    }
+
     private func toggle() {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.7)) {
             isOpen ? close() : open()
@@ -1212,22 +1359,17 @@ private struct EmptyDrawerView: View {
     private func close() { isOpen = false; targetOffset = closedY }
 }
 
+
 // MARK: - Preview Helpers
 
 #if DEBUG
 extension CategoryPageView {
-    init(category: Category, userLocation: CLLocation, heading: CLLocationDirection?,
+    init(category: Category, origin: Origin, heading: CLLocationDirection?,
          onSnapshot: @escaping (ScreenSnapshot) -> Void, previewPlaces: [Place]) {
-        self.category = category
-        self.userLocation = userLocation
-        self.heading = heading
-        self.onSnapshot = onSnapshot
-        self.isActive = false
-        self._places = State(initialValue: previewPlaces)
-        self._isLoading = State(initialValue: false)
-        self._directionsResult = State(initialValue: nil)
-        self._selectedPlace = State(initialValue: nil)
-        self._drawerOpen = State(initialValue: false)
+        self.init(category: category, origin: origin, heading: heading,
+                  savedSpots: SavedSpotsStore(defaults: UserDefaults(suiteName: "preview-saved-spots")!),
+                  onSnapshot: onSnapshot, isActive: false,
+                  model: .preview(category, places: previewPlaces, origin: origin))
     }
 }
 #endif
@@ -1263,7 +1405,11 @@ private extension Place {
     }
 }
 
+
 private let previewLocation = CLLocation(latitude: 40.7128, longitude: -74.0060)
+private let previewOrigin = Origin.device(previewLocation, generation: 1)
+private let previewManual = Origin.manual(
+    ManualOrigin(label: "Union Square", latitude: 40.7359, longitude: -73.9911), generation: 2)
 
 private let mockBECPlaces: [Place] = [
     .mock(id: "b1", name: "Eisenberg's Sandwich Shop", address: "174 5th Ave", lat: 40.7411, lng: -73.9897, rating: 4.6, review: "The BEC here is a religious experience.", reviewAuthor: "M. Feinberg"),
@@ -1294,25 +1440,23 @@ private let mockBagelPlaces: [Place] = [
 
 #if DEBUG
 #Preview("BEC – Loaded") {
-    CategoryPageView(category: .bec, userLocation: previewLocation, heading: 30, onSnapshot: { _ in }, previewPlaces: mockBECPlaces)
+    CategoryPageView(category: .bec, origin: previewOrigin, heading: 30, onSnapshot: { _ in }, previewPlaces: mockBECPlaces)
 }
 
 #Preview("Pizza – Loaded") {
-    CategoryPageView(category: .pizza, userLocation: previewLocation, heading: 30, onSnapshot: { _ in }, previewPlaces: mockPizzaPlaces)
+    CategoryPageView(category: .pizza, origin: previewOrigin, heading: 30, onSnapshot: { _ in }, previewPlaces: mockPizzaPlaces)
 }
 
-#Preview("Bagel – Loaded") {
-    CategoryPageView(category: .bagel, userLocation: previewLocation, heading: 30, onSnapshot: { _ in }, previewPlaces: mockBagelPlaces)
+#Preview("Bagel – From Union Square") {
+    CategoryPageView(category: .bagel, origin: previewManual, heading: nil, onSnapshot: { _ in }, previewPlaces: mockBagelPlaces)
 }
 
 #Preview("Dumplings – Waiting for art") {
     CategoryPageView(category: Category(key: "dumplings", label: "Dumplings"),
-                     userLocation: previewLocation, heading: 30, onSnapshot: { _ in },
+                     origin: previewOrigin, heading: 30, onSnapshot: { _ in },
                      previewPlaces: [.mock(name: "Dumpling House", address: "E 14th St")])
 }
-#endif
 
-#if DEBUG
 #Preview("Drawer – BEC Open") {
     ZStack(alignment: .bottom) {
         Color(red: 14/255, green: 12/255, blue: 10/255).ignoresSafeArea()
@@ -1320,44 +1464,32 @@ private let mockBagelPlaces: [Place] = [
             isOpen: .constant(true),
             place: mockBECPlaces[0],
             allPlaces: mockBECPlaces,
-            userLocation: previewLocation,
+            origin: previewOrigin,
             category: .bec,
             accentColor: Color(red: 0, green: 102/255, blue: 178/255),
-            directionsResult: nil,
+            walk: (minutes: 7, approximate: false),
+            route: DirectionsResult(durationMinutes: 7, blockDescription: "three blocks uptown",
+                                    warnings: ["Walking directions are in beta. Use caution."],
+                                    copyrights: "Map data ©2026 Google"),
+            isSaved: true,
             onSelectPlace: { _ in },
             startFullyOpen: true
         )
     }
 }
 
-#Preview("Drawer – Pizza Open") {
+#Preview("Drawer – Pizza From Union Square") {
     ZStack(alignment: .bottom) {
         Color(red: 14/255, green: 12/255, blue: 10/255).ignoresSafeArea()
         DrawerView(
             isOpen: .constant(true),
             place: mockPizzaPlaces[0],
             allPlaces: mockPizzaPlaces,
-            userLocation: previewLocation,
+            origin: previewManual,
             category: .pizza,
             accentColor: Color(red: 238/255, green: 53/255, blue: 46/255),
-            directionsResult: nil,
-            onSelectPlace: { _ in },
-            startFullyOpen: true
-        )
-    }
-}
-
-#Preview("Drawer – Bagel Open") {
-    ZStack(alignment: .bottom) {
-        Color(red: 14/255, green: 12/255, blue: 10/255).ignoresSafeArea()
-        DrawerView(
-            isOpen: .constant(true),
-            place: mockBagelPlaces[0],
-            allPlaces: mockBagelPlaces,
-            userLocation: previewLocation,
-            category: .bagel,
-            accentColor: Color(red: 1, green: 99/255, blue: 25/255),
-            directionsResult: nil,
+            walk: (minutes: 12, approximate: true),
+            preview: .unavailable,
             onSelectPlace: { _ in },
             startFullyOpen: true
         )

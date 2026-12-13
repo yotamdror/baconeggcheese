@@ -2,7 +2,7 @@ import Foundation
 import CoreLocation
 
 /// A business someone searched for by name. Transient: shown, never stored.
-struct SpotCandidate: Decodable, Identifiable, Equatable {
+struct SpotCandidate: Decodable, Identifiable, Hashable {
     let placeId: String
     let name: String
     let address: String

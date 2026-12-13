@@ -5,6 +5,8 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     private let manager = CLLocationManager()
 
     @Published var location: CLLocation?
+    /// Increments with every published fix, in the same update as `location`.
+    @Published private(set) var fixGeneration = 0
     @Published var heading: CLLocationDirection?
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
 
@@ -31,6 +33,7 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
         guard let newLocation = locations.last else { return }
         if let current = location, current.distance(from: newLocation) < 200 { return }
         location = newLocation
+        fixGeneration += 1
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {

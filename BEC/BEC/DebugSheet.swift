@@ -33,19 +33,29 @@ struct ScreenSnapshot {
     let walkMins: Int
     let direction: String
     let status: String
+    /// True while the minutes are a straight-line estimate, not a routed walk.
+    var approximate = false
+    var origin = "device"
 }
 
 // MARK: - Debug Sheet
 
 struct DebugSheetView: View {
-    let userLocation: CLLocation
+    let origin: Origin
     let heading: CLLocationDirection?
     let snapshot: ScreenSnapshot?
 
     @Environment(\.dismiss) private var dismiss
 
+    private var userLocation: CLLocation { origin.location }
     private var coord: CLLocationCoordinate2D { userLocation.coordinate }
-    private var inManhattan: Bool { LocationManager.isInManhattan(userLocation) }
+    // The polygon only ever runs on a device fix, never on Google coordinates.
+    private var inManhattan: Bool? {
+        origin.usesDeviceGeometry ? LocationManager.isInManhattan(userLocation) : nil
+    }
+    private var originText: String {
+        origin.manual.map { "manual · \($0.label)" } ?? "device"
+    }
 
     private var appVersion: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
@@ -96,7 +106,7 @@ struct DebugSheetView: View {
         Section("SCREEN") {
             if let s = snapshot {
                 row("Place", s.placeName)
-                row("Walk time", "\(s.walkMins) min")
+                row("Walk time", "\(s.walkMins) min" + (s.approximate ? " (estimate)" : ""))
                 row("Direction", s.direction)
                 row("Status", s.status)
             } else {
@@ -109,13 +119,14 @@ struct DebugSheetView: View {
 
     private var locationSection: some View {
         Section("LOCATION") {
+            row("Origin", originText)
             row("Coordinates", String(format: "%.5f, %.5f", coord.latitude, coord.longitude))
             row("Accuracy", String(format: "±%.0f m", userLocation.horizontalAccuracy))
             row("GPS fix", Self.timeFmt.string(from: userLocation.timestamp))
             LabeledContent("isInManhattan") {
-                Text(inManhattan ? "true" : "false")
+                Text(inManhattan.map { $0 ? "true" : "false" } ?? "skipped (manual)")
                     .monospaced()
-                    .foregroundStyle(inManhattan ? .green : .orange)
+                    .foregroundStyle(inManhattan == true ? .green : .orange)
             }
         }
     }
@@ -162,7 +173,7 @@ struct DebugSheetView: View {
         if let s = snapshot {
             screenBlock = """
             Place:     \(s.placeName)
-            Walk time: \(s.walkMins) min
+            Walk time: \(s.walkMins) min\(s.approximate ? " (estimate)" : "")
             Direction: \(s.direction)
             Status:    \(s.status)
             """
@@ -178,10 +189,11 @@ struct DebugSheetView: View {
         \(screenBlock)
 
         --- LOCATION ---
+        Origin:        \(originText)
         Coordinates:   \(String(format: "%.5f, %.5f", coord.latitude, coord.longitude))
         Accuracy:      ±\(String(format: "%.0f", userLocation.horizontalAccuracy)) m
         GPS fix:       \(gpsFix)
-        isInManhattan: \(inManhattan)
+        isInManhattan: \(inManhattan.map { $0 ? "true" : "false" } ?? "skipped (manual)")
 
         --- COMPASS ---
         Heading: \(headingStr)
@@ -198,7 +210,7 @@ struct DebugSheetView: View {
 
 #Preview("Debug Sheet") {
     DebugSheetView(
-        userLocation: CLLocation(latitude: 40.7128, longitude: -74.0060),
+        origin: .device(CLLocation(latitude: 40.7128, longitude: -74.0060), generation: 1),
         heading: 45.0,
         snapshot: ScreenSnapshot(placeName: "LEO'S BAGELS", walkMins: 7, direction: "UPTOWN", status: "OPEN · closes 3pm")
     )
