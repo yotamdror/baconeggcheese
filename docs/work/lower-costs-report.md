@@ -103,9 +103,11 @@ Rollback: turn a feature's operation off (the phone falls back to estimate and l
 redeploy one function. Never drop the counter tables. See `supabase/GOOGLE_BUDGET.md` and
 `supabase/FOOD_ART.md`.
 
-## Visual changes waiting for your approval
+## Visual changes (approved 13 December)
 
-Screenshots: `docs/work/mocks/lower-costs/01`–`05` (393×852, simulated Times Square).
+Screenshots: `docs/work/mocks/lower-costs/01`–`05` (393×852, simulated Times Square). Approved as
+built, with the drawer order kept. Saved spots was changed afterwards to the shared header
+(`e7c2f44`); its screenshot `05` predates that change.
 
 - The caption under the big number reads `MIN WALK · ROUGHLY` while the time is a straight-line
   estimate.
