@@ -206,11 +206,13 @@ $$;
 reset role;
 
 -- Seeds: shipped paths observe without limits; new optional paths are off.
+-- Includes 20261213060000_route_and_spot.sql (places_details_ids observes,
+-- walk_route is on); route_and_spot.sql covers those rows.
 do $$
 begin
   assert (select array_agg(sku order by sku) from public.google_budget_skus
           where mode = 'observe' and daily_limit is null and monthly_limit is null)
-    = array['directions', 'places_nearby_enterprise',
+    = array['directions', 'places_details_ids', 'places_nearby_enterprise',
             'places_nearby_enterprise_atmosphere', 'places_text_enterprise',
             'places_text_enterprise_atmosphere', 'places_text_pro', 'static_maps'];
   assert (select array_agg(sku order by sku) from public.google_budget_skus where mode = 'off')
@@ -223,7 +225,8 @@ begin
     = (select pg_get_constraintdef(oid) from pg_constraint
        where conrelid = 'public.google_budget_skus'::regclass and conname like '%sku_check');
   assert (select array_agg(operation order by operation) from public.google_budget_operations
-          where enabled) = array['directions_legacy', 'food_search', 'geocode', 'maps_legacy'];
+          where enabled)
+    = array['directions_legacy', 'food_search', 'geocode', 'maps_legacy', 'walk_route'];
   assert (select array_agg(operation order by operation) from public.google_budget_operations
           where not enabled) = array['origin_suggest', 'route_preview', 'spot_details', 'spot_find'];
   assert not (select emergency_stop from public.google_budget_switch);

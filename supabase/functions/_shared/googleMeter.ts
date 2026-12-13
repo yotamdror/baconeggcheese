@@ -5,8 +5,9 @@
 import type { Service } from "./foodCatalog.ts";
 
 // Billing SKU = endpoint + the highest field-mask tier it requests. Every
-// SKU in docs/lower-costs/economics.md. Keep in step with both check
-// constraints in 20261213030000_google_budget.sql.
+// SKU in docs/lower-costs/economics.md, plus the free Place Details IDs-only
+// refresh. Keep in step with both check constraints (last redefined in
+// 20261213060000_route_and_spot.sql).
 export type Sku =
   | "places_text_enterprise_atmosphere"
   | "places_nearby_enterprise_atmosphere"
@@ -17,6 +18,8 @@ export type Sku =
   | "places_details_enterprise_atmosphere"
   | "places_details_enterprise"
   | "places_details_essentials"
+  // Place Details Essentials IDs Only: free, refreshes a saved spot's ID.
+  | "places_details_ids"
   | "places_autocomplete"
   | "directions"
   | "compute_routes_essentials"
@@ -28,6 +31,8 @@ export type Operation =
   | "directions_legacy"
   | "maps_legacy"
   | "geocode"
+  // directions-proxy v2: one walking route that also feeds the map tile.
+  | "walk_route"
   | "spot_find"
   | "spot_details"
   | "route_preview"
