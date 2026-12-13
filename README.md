@@ -10,6 +10,22 @@ The catalog recognizes 20 foods before any AI calls, including the three origina
 
 See [Food catalog setup and tests](supabase/FOOD_ART.md) for the database, API contracts, privacy checks and opt-in spending limits.
 
+### Search near, Find a spot and Saved spots (unreleased)
+
+The drawer holds three quiet rows. Nothing new sits on the main screen.
+
+- **Near · Me** searches from a typed address, cross street or landmark instead of the phone. The big number then reads as an estimate ("MIN WALK · ROUGHLY") and the arrow gives way to "FROM UNION SQUARE", because a typed place has no compass and the Manhattan grid math only runs on a real GPS fix. **Use my location** switches back.
+- **Find a spot** looks up one shop by name near the current origin. Opening a result fetches its details once. It never adds a food page and never claims the shop sells the food.
+- **Saved spots** keeps hearted places on the phone only: a Google place ID, a nickname and the date. No account and no server copy. Opening a saved spot fetches fresh hours; an ID older than a year is confirmed first.
+
+Every search runs only when you press Search, never while typing. Walking directions open Google Maps with the place ID, so no extra Directions request is made.
+
+### Fewer Google requests (unreleased)
+
+Each food page asks Google once per visit. In Manhattan it fetches one walking route for the top spot so the blocks are exact; elsewhere, and from a typed place, it shows a straight-line estimate until you open the drawer. The map tile loads only while the drawer is open and draws the route already fetched, so it costs one Static Maps call and no second route. A page you swipe past in under a quarter second never searches. Results stay on screen for a minute before a revisit searches again.
+
+All Google calls go through one server-side budget with daily and monthly caps per SKU. See [Google budget](supabase/GOOGLE_BUDGET.md) for the caps, modes and switches.
+
 ## The problem
 
 Generic map apps give you compass directions. In Manhattan, compass directions are wrong — the street grid runs 29° west of true north. "Northeast" means nothing to a New Yorker. "Two blocks uptown, one avenue east" does.
@@ -113,11 +129,16 @@ Pizza uses Google Nearby Search for `pizza_restaurant`. BEC and bagel use Text S
 iPhone (SwiftUI)
     │
     ├── LocationManager    CLLocation + heading, isInManhattan ray cast
-    ├── PlacesService   ──► Supabase Edge Function ──► Google Places API (New)
-    └── DirectionsService ► Supabase Edge Function ──► Google Directions API
+    ├── FoodPageModel      one search, one route, map only with the drawer open
+    ├── PlacesService   ──► places-proxy     ──► Places API (New): Text/Nearby Search
+    ├── DirectionsService ► directions-proxy ──► Directions API (walking) + signed route token
+    ├── MapPreviewService ► maps-proxy       ──► Static Maps (reuses the route token)
+    ├── GeocodeService  ──► geocode-proxy    ──► Text Search (Search near)
+    ├── SpotService     ──► spot-proxy       ──► Text Search Pro + Place Details (Find a spot)
+    └── SavedSpotsStore    on-device only (UserDefaults)
                                     │
                               Deno / TypeScript
-                              Rate limiting · block math · hours labels · usage logging
+                              Shared spend guard · rate limiting · block math · hours labels
 ```
 
 The phone uses account-free Supabase endpoints. API keys and block calculations stay on the server. The places proxy records category and result count for built-in searches only. Earlier builds attempted to log rounded coordinates. This change leaves existing records untouched. The private artwork worker requires its own secret.
@@ -135,6 +156,7 @@ Place:     LEO'S BAGELS
 Walk time: 7 min
 Direction: UPTOWN
 Status:    OPEN · closes 3pm
+Origin:    device
 
 --- LOCATION ---
 Coordinates:   40.75800, -73.98550
@@ -157,16 +179,11 @@ During development the workflow was: notice a wrong direction in the field → s
 
 ## Future iterations
 
-- **Save a spot for later** — Bookmark a place (usual bodega, bagel shop, slice spot) so you can jump back without running a fresh search. Useful for “I’ll hit this one tomorrow” or a commute default that isn’t always the geographically closest pin.
-- **Home Screen widget** — Glanceable walk time and direction; refresh from cache when the main app runs, with an optional manual reload (see `origin/claude/homescreen-widget-food-0gonX` for a cache-first timeline that avoids background Places/Directions calls).
-
-## Future iterations
-
 Not on `main` yet — each item is scoped to a branch (or remote branch) until it's ready to ship.
 
 | Idea | Branch | Notes |
 |------|--------|-------|
-| Save a spot for later | — | Bookmark a usual bodega / bagel / slice without re-searching |
+| Save a spot for later | `claude/friendly-dirac-5taj4g` (unreleased) | Built as Saved spots, on-device only |
 | Home Screen widget | `origin/claude/homescreen-widget-food-0gonX` | Cache-first timeline; no background Places/Directions polling |
 | Share result | `share-button` | Small, subtle share control + App Store link in shared text |
 | Success funnel analytics | `success-metrics` | Anonymous usage events (no accounts); see branch README |
@@ -175,4 +192,4 @@ Not on `main` yet — each item is scoped to a branch (or remote branch) until i
 
 - **iOS**: Swift, SwiftUI, CoreLocation
 - **Backend**: Deno (TypeScript) on Supabase Edge Functions
-- **APIs**: Google Places API (New), Google Directions API
+- **APIs**: Google Places API (New), Google Directions API, Google Static Maps
