@@ -1,0 +1,343 @@
+import { checkRateLimit } from "../_shared/rateLimit.ts";
+
+// lookupFood reads a server-approved canonical key. The caller cannot supply
+// a Google query or use an unregistered food to trigger a paid search.
+interface Dependencies {
+  lookupFood: (key: string) => Promise<{ key: string; search: string } | null>;
+  googleKey: string;
+  supabaseUrl: string;
+  anonKey: string;
+  fetcher?: (url: string, init: RequestInit) => Promise<Response>;
+}
+
+interface Coordinates {
+  latitude: number;
+  longitude: number;
+}
+
+interface GooglePlace {
+  id?: string;
+  displayName?: { text?: string };
+  location?: Coordinates;
+  currentOpeningHours?: Record<string, unknown>;
+  regularOpeningHours?: Record<string, unknown>;
+  reviews?: unknown;
+}
+
+const PLACES_BASE = "https://places.googleapis.com/v1";
+const RADIUS_METERS = 1200; // ~15 min walk at 80 m/min
+
+const FIELD_MASK = [
+  "places.id",
+  "places.displayName",
+  "places.formattedAddress",
+  "places.location",
+  "places.rating",
+  "places.currentOpeningHours.openNow",
+  "places.currentOpeningHours.periods",
+  "places.regularOpeningHours.openNow",
+  "places.regularOpeningHours.periods",
+  "places.priceLevel",
+  "places.googleMapsUri",
+].join(",");
+
+const REVIEW_KEYWORDS: Record<string, string[]> = {
+  bagel: ["bagel"],
+  pizza: ["pizza"],
+};
+
+function reviewIsRelevant(text: string, category: string): boolean {
+  const lower = text.toLowerCase();
+  if (category === "bec") {
+    return lower.includes("egg") && lower.includes("cheese");
+  }
+  return (REVIEW_KEYWORDS[category] ?? []).some((k) => lower.includes(k));
+}
+
+function wordCount(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
+};
+
+// Returns "closes 11pm" or "opens 7am" using NYC local time and the place's period data.
+function computeHoursLabel(
+  openingHours: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!openingHours) return null;
+  const openNow = openingHours.openNow as boolean | undefined;
+  const periods = openingHours.periods as
+    | Array<{
+      open?: { day: number; hour: number; minute: number };
+      close?: { day: number; hour: number; minute: number };
+    }>
+    | undefined;
+  if (!periods?.length) return null;
+
+  // Current NYC time components
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "long",
+    hour: "numeric",
+    minute: "numeric",
+    hour12: false,
+  }).formatToParts(now);
+  const dayNames: Record<string, number> = {
+    Sunday: 0,
+    Monday: 1,
+    Tuesday: 2,
+    Wednesday: 3,
+    Thursday: 4,
+    Friday: 5,
+    Saturday: 6,
+  };
+  const currentDay =
+    dayNames[parts.find((p) => p.type === "weekday")?.value ?? "Sunday"] ?? 0;
+  const currentHour =
+    parseInt(parts.find((p) => p.type === "hour")?.value ?? "0") % 24;
+  const currentMin = parseInt(
+    parts.find((p) => p.type === "minute")?.value ?? "0",
+  );
+  const currentMins = currentHour * 60 + currentMin;
+
+  const fmt = (hour: number, minute: number): string => {
+    const suffix = hour < 12 ? "am" : "pm";
+    const h = hour % 12 || 12;
+    return minute === 0
+      ? `${h}${suffix}`
+      : `${h}:${minute.toString().padStart(2, "0")}${suffix}`;
+  };
+
+  if (openNow) {
+    for (const period of periods) {
+      if (!period.close) return null; // 24/7
+      const { day: od, hour: oh, minute: om } = period.open ??
+        { day: 0, hour: 0, minute: 0 };
+      const { day: cd, hour: ch, minute: cm } = period.close;
+      const openMins = oh * 60 + om;
+      const closeMins = ch * 60 + cm;
+      const active =
+        (od === cd && od === currentDay && currentMins >= openMins &&
+          currentMins < closeMins) ||
+        (od !== cd && od === currentDay && currentMins >= openMins) ||
+        (od !== cd && cd === currentDay && currentMins < closeMins);
+      if (active) return `closes ${fmt(ch, cm)}`;
+    }
+    return null;
+  } else {
+    for (let offset = 0; offset <= 7; offset++) {
+      const checkDay = (currentDay + offset) % 7;
+      for (const period of periods) {
+        if ((period.open?.day ?? 0) !== checkDay) continue;
+        const openMins = (period.open?.hour ?? 0) * 60 +
+          (period.open?.minute ?? 0);
+        if (offset === 0 && openMins <= currentMins) continue;
+        return `opens ${fmt(period.open!.hour, period.open!.minute)}`;
+      }
+    }
+    return null;
+  }
+}
+
+function validCoordinates(latitude: unknown, longitude: unknown) {
+  return typeof latitude === "number" && Math.abs(latitude) <= 90 &&
+    typeof longitude === "number" && Math.abs(longitude) <= 180;
+}
+
+// Text Search only biases the ranking towards the circle. Enforce its
+// straight-line radius locally. Actual walking time is obtained separately.
+function withinRadius(a: Coordinates, b: Coordinates): boolean {
+  const radians = Math.PI / 180;
+  const deltaLat = (b.latitude - a.latitude) * radians;
+  const deltaLon = (b.longitude - a.longitude) * radians;
+  const h = Math.sin(deltaLat / 2) ** 2 +
+    Math.cos(a.latitude * radians) * Math.cos(b.latitude * radians) *
+      Math.sin(deltaLon / 2) ** 2;
+  return h <= Math.sin(RADIUS_METERS / (2 * 6371000)) ** 2;
+}
+
+function usableMatch(place: GooglePlace, center: Coordinates): boolean {
+  if (
+    typeof place?.id !== "string" || !place.id ||
+    typeof place.displayName?.text !== "string" || !place.displayName.text ||
+    !place.location
+  ) return false;
+  const open = place.currentOpeningHours?.openNow ??
+    place.regularOpeningHours?.openNow;
+  return open === true &&
+    validCoordinates(place.location.latitude, place.location.longitude) &&
+    withinRadius(center, place.location);
+}
+
+export function createPlacesHandler(deps: Dependencies) {
+  return async (req: Request) => {
+    if (req.method === "OPTIONS") {
+      return new Response("ok", { headers: CORS_HEADERS });
+    }
+    if (req.method !== "POST") return jsonError("Use POST", 405);
+    if (!checkRateLimit(req, 20)) return jsonError("Too many requests", 429);
+
+    const { category, latitude, longitude } =
+      await req.json().catch(() => null) ?? {};
+    if (
+      typeof category !== "string" || category.length > 64 ||
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(category) ||
+      !validCoordinates(latitude, longitude)
+    ) {
+      return jsonError("Invalid category or coordinates", 400);
+    }
+
+    try {
+      const custom = !["bec", "bagel", "pizza"].includes(category);
+      const center = { latitude, longitude };
+      let query = category === "bec" ? "bacon egg and cheese" : category;
+      if (custom) {
+        const food = await deps.lookupFood(category);
+        if (!food || food.key !== category || !food.search.trim()) {
+          return jsonError("Unknown category", 400);
+        }
+        query = food.search;
+      }
+
+      const results = category === "pizza"
+        ? await searchNearbyPizza(deps, center)
+        : await searchByText(deps, query, center, custom);
+
+      const places = results
+        .filter((place) => !custom || usableMatch(place, center))
+        .map((place) => {
+          const reviews = custom ? [] : pickAllReviews(place.reviews, category);
+          const hours = custom && place.currentOpeningHours?.openNow == null
+            ? place.regularOpeningHours
+            : place.currentOpeningHours ?? place.regularOpeningHours;
+          return {
+            ...place,
+            hoursLabel: computeHoursLabel(hours),
+            highlightedReview: reviews[0] ?? null,
+            reviews,
+          };
+        });
+
+      // The existing usage_events table only accepts the three built-in IDs.
+      if (!custom) void logUsageEvent(deps, category, places.length);
+
+      return new Response(JSON.stringify({ places }), {
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+      });
+    } catch {
+      // Don't log the request or upstream response: both can contain coordinates.
+      return jsonError("Place search unavailable", 502);
+    }
+  };
+}
+
+function searchNearbyPizza(deps: Dependencies, center: Coordinates) {
+  return search(deps, "searchNearby", {
+    includedTypes: ["pizza_restaurant"],
+    locationRestriction: { circle: { center, radius: RADIUS_METERS } },
+  }, false);
+}
+
+function searchByText(
+  deps: Dependencies,
+  query: string,
+  center: Coordinates,
+  custom: boolean,
+) {
+  return search(deps, "searchText", {
+    textQuery: query,
+    locationBias: { circle: { center, radius: RADIUS_METERS } },
+    ...(custom ? { openNow: true } : {}),
+  }, custom);
+}
+
+async function search(
+  deps: Dependencies,
+  endpoint: "searchNearby" | "searchText",
+  params: Record<string, unknown>,
+  custom: boolean,
+): Promise<GooglePlace[]> {
+  const res = await (deps.fetcher ?? fetch)(
+    `${PLACES_BASE}/places:${endpoint}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": deps.googleKey,
+        "X-Goog-FieldMask": custom
+          ? FIELD_MASK
+          : FIELD_MASK + ",places.reviews",
+      },
+      body: JSON.stringify({
+        ...params,
+        rankPreference: "DISTANCE",
+        maxResultCount: 10,
+        languageCode: "en",
+      }),
+    },
+  );
+
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error("Places API error");
+  }
+  const { places = [] } = await res.json();
+  if (!Array.isArray(places)) throw new Error("Invalid Places API response");
+  return places;
+}
+
+function pickAllReviews(
+  reviews: unknown,
+  category: string,
+  max = 5,
+): Array<{ text: string; author: string }> {
+  if (!Array.isArray(reviews)) return [];
+  return reviews
+    .filter((r) => {
+      const text: string = r?.text?.text ?? "";
+      return reviewIsRelevant(text, category) && wordCount(text) <= 60;
+    })
+    .slice(0, max)
+    .map((r) => ({
+      text: r?.text?.text ?? "",
+      author: r?.authorAttribution?.displayName ?? "",
+    }));
+}
+
+function jsonError(message: string, status: number) {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+  });
+}
+
+async function logUsageEvent(
+  deps: Dependencies,
+  category: string,
+  resultCount: number,
+) {
+  if (!deps.supabaseUrl || !deps.anonKey) return;
+  try {
+    const res = await (deps.fetcher ?? fetch)(
+      `${deps.supabaseUrl}/rest/v1/usage_events`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: deps.anonKey,
+          Authorization: `Bearer ${deps.anonKey}`,
+          Prefer: "return=minimal",
+        },
+        body: JSON.stringify({ category, result_count: resultCount }),
+      },
+    );
+    await res.body?.cancel();
+  } catch {
+    // Usage counts are best-effort.
+  }
+}

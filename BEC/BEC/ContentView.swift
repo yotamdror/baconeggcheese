@@ -15,30 +15,29 @@ extension Color {
 
 // MTA subway line colors — per category
 extension Category {
+    private var accentRGB: Int {
+        switch self {
+        case .bec:   return 0x0066B2
+        case .bagel: return 0xFFFFFF
+        case .pizza: return 0xFF6600
+        default:
+            if key == "dumplings" { return 0xFFDA48 }
+            // Swift's hashValue changes between launches. Keep each sign's ink stable.
+            let palette = [0xFF8580, 0xFFDA48, 0x49B796, 0x98CBFF]
+            let index = key.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }
+            return palette[index]
+        }
+    }
+
     var accentColor: Color {
-        switch self {
-        case .bec:   return Color(red: 0,       green: 102/255, blue: 178/255) // MTA signage blue
-        case .bagel: return Color.white
-        case .pizza: return Color(red: 255/255, green: 102/255, blue: 0/255)   // FF6600
-        }
+        let rgb = accentRGB
+        return Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255)
     }
 
-    var accentHex: String {
-        switch self {
-        case .bec:   return "0066B2"
-        case .bagel: return "FFFFFF"
-        case .pizza: return "FF6600"
-        }
-    }
+    var accentHex: String { String(format: "%06X", accentRGB) }
 
-    // Text/icon color to use on top of accentColor background
-    var onAccentColor: Color {
-        switch self {
-        case .bec:   return .white
-        case .bagel: return .black
-        case .pizza: return .white
-        }
-    }
+    var onAccentColor: Color { self == .bec || self == .pizza ? .white : .black }
 
     var iconMaxSize: CGFloat { 300 }
 }
@@ -205,23 +204,12 @@ struct PermissionView: View {
 struct MainView: View {
     let userLocation: CLLocation
     let heading: CLLocationDirection?
-    // Extended circular array: [pizza(wrap), bec, bagel, pizza, bec(wrap)]
-    // Real pages at indices 1-3; wraps at 0 and 4 snap back silently.
-    private let circularCategories: [Category] = [.pizza, .bec, .bagel, .pizza, .bec]
-    @State private var selectedTab = 1  // Start on bec
+    @StateObject private var menu = FoodMenu()
+    @State private var showFoods = false
     #if DEBUG
     @State private var showDebugSheet = false
     @State private var screenSnapshots: [Category: ScreenSnapshot] = [:]
     #endif
-
-    // Maps extended tab index to dot index (0=bec, 1=bagel, 2=pizza)
-    private var dotIndex: Int {
-        switch selectedTab {
-        case 0: return 2
-        case 4: return 0
-        default: return selectedTab - 1
-        }
-    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -230,53 +218,52 @@ struct MainView: View {
                 .frame(width: 0, height: 0)
             #endif
 
-            TabView(selection: $selectedTab) {
-                ForEach(Array(circularCategories.enumerated()), id: \.offset) { index, category in
+            TabView(selection: $menu.selected) {
+                ForEach(menu.tabs, id: \.self) { tab in
                     CategoryPageView(
-                        category: category,
+                        category: tab.category,
                         userLocation: userLocation,
                         heading: heading,
                         onSnapshot: { snap in
                             #if DEBUG
-                            screenSnapshots[category] = snap
+                            screenSnapshots[tab.category] = snap
                             #endif
-                        }
+                        },
+                        isActive: !tab.wraps && menu.selected == tab,
+                        onManageFoods: { showFoods = true }
                     )
-                    .tag(index)
+                    .tag(tab)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
-            .onChange(of: selectedTab) {
-                if selectedTab == 0 {
-                    var t = Transaction(); t.disablesAnimations = true
-                    withTransaction(t) { selectedTab = 3 }
-                } else if selectedTab == 4 {
-                    var t = Transaction(); t.disablesAnimations = true
-                    withTransaction(t) { selectedTab = 1 }
-                }
+            .onChange(of: menu.selected) {
+                guard menu.selected.wraps else { return }
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { menu.select(menu.selected.category) }
             }
 
-            // 6px dots
-            HStack(spacing: 8) {
-                ForEach(Array(Category.allCases.enumerated()), id: \.offset) { idx, cat in
-                    Circle()
-                        .fill(idx == dotIndex ? Color.white : Color.white.opacity(0.3))
-                        .frame(width: 6, height: 6)
-                        .shadow(
-                            color: idx == dotIndex ? Color.white.opacity(0.5) : .clear,
-                            radius: 3
-                        )
-                        .animation(.easeInOut(duration: 0.3), value: selectedTab)
-                        .onTapGesture { selectedTab = idx + 1 }
+            let ink = menu.selected.category.onAccentColor
+            HStack(spacing: 0) {
+                ForEach(menu.visibleDots) { food in
+                    Button { menu.select(food) } label: {
+                        Circle()
+                            .fill(ink.opacity(menu.selected.category == food ? 1 : 0.3))
+                            .frame(width: 6, height: 6)
+                            .frame(width: 14, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(food.label)
+                    .accessibilityAddTraits(menu.selected.category == food ? .isSelected : [])
                 }
             }
-            .padding(.top, 8)
+            .padding(.top, 2)
         }
         .background(Color.bg)
+        .sheet(isPresented: $showFoods) { MyFoodsView(menu: menu) }
         #if DEBUG
         .sheet(isPresented: $showDebugSheet) {
-            DebugSheetView(userLocation: userLocation, heading: heading, snapshot: screenSnapshots[circularCategories[selectedTab]])
+            DebugSheetView(userLocation: userLocation, heading: heading, snapshot: screenSnapshots[menu.selected.category])
         }
         #endif
     }
@@ -425,9 +412,17 @@ struct CategoryPageView: View {
     let userLocation: CLLocation
     let heading: CLLocationDirection?
     let onSnapshot: (ScreenSnapshot) -> Void
+    var isActive = true
+    var onManageFoods: () -> Void = {}
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var artwork: UIImage?
     @State private var places: [Place] = []
     @State private var isLoading = true
+    @State private var failed = false
+    @State private var retry = 0
+    @State private var lastSearch: String?
+    @State private var lastSearchTime = Date.distantPast
     @State private var isLoadingDirections = false
     @State private var directionsResult: DirectionsResult?
     @State private var selectedPlace: Place?
@@ -438,8 +433,10 @@ struct CategoryPageView: View {
     private let peekH: CGFloat = 96
     private var accentColor: Color { category.accentColor }
 
-    var locationKey: String {
-        String(format: "%.3f,%.3f", userLocation.coordinate.latitude, userLocation.coordinate.longitude)
+    private var searchID: String? {
+        guard isActive, scenePhase == .active else { return nil }
+        let origin = String(format: "%.3f,%.3f", userLocation.coordinate.latitude, userLocation.coordinate.longitude)
+        return "\(category.key):\(origin):\(retry)"
     }
 
     var body: some View {
@@ -465,7 +462,11 @@ struct CategoryPageView: View {
                     category: category,
                     accentColor: accentColor,
                     directionsResult: directionsResult,
-                    onSelectPlace: selectPlace
+                    onSelectPlace: selectPlace,
+                    onManageFoods: {
+                        drawerOpen = false
+                        onManageFoods()
+                    }
                 )
                 .id("\(category.id)-\(closest.id)")
                 .transition(.identity)
@@ -473,11 +474,26 @@ struct CategoryPageView: View {
             } else {
                 noResultsView
                     .padding(.bottom, peekH)
-                EmptyDrawerView(category: category, accentColor: accentColor)
+                EmptyDrawerView(category: category, accentColor: accentColor, failed: failed, onManageFoods: onManageFoods)
                     .transition(.identity)
             }
         }
-        .task(id: locationKey) { await load() }
+        .task(id: searchID) {
+            // Keep fast swipes cheap, but don't keep yesterday's opening hours
+            // when someone brings the app back at the same location.
+            guard let searchID, lastSearch != searchID || Date().timeIntervalSince(lastSearchTime) > 60 else { return }
+            await load(searchID)
+        }
+        .task(id: isActive && scenePhase == .active) {
+            guard isActive, scenePhase == .active, category.iconName == nil else { return }
+            do {
+                let image = try await FoodCatalog.artwork(for: category.key)
+                guard !Task.isCancelled else { return }
+                artwork = image
+            } catch {
+                // Keep any previously loaded drawing during a temporary outage.
+            }
+        }
         .onChange(of: currentPlace?.id) { fireSnapshot() }
         .onChange(of: directionsResult?.durationMinutes) { fireSnapshot() }
     }
@@ -486,6 +502,27 @@ struct CategoryPageView: View {
         let absolute = place.bearing(from: userLocation)
         guard let h = heading else { return absolute }
         return (absolute - h + 360).truncatingRemainder(dividingBy: 360)
+    }
+
+    private var foodSign: some View {
+        Group {
+            if let name = category.iconName {
+                Image(name).resizable().scaledToFit()
+            } else if let artwork {
+                Image(uiImage: artwork).resizable().scaledToFit()
+            } else {
+                Text(category.label)
+                    .font(.custom("Cooper Black", size: 66))
+                    .minimumScaleFactor(0.32)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .foregroundStyle(category.onAccentColor)
+                    .rotationEffect(.degrees(-5))
+                    .padding(.horizontal, 12)
+            }
+        }
+        .frame(maxWidth: category.iconMaxSize, maxHeight: category.iconMaxSize)
+        .accessibilityLabel(category.label)
     }
 
     @ViewBuilder
@@ -507,15 +544,7 @@ struct CategoryPageView: View {
             Spacer(minLength: 0)
 
             // Hero image
-            Group {
-                Image(category.iconName)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: category.iconMaxSize, maxHeight: category.iconMaxSize)
-            }
-            .id(category.id)
-            .transition(.scale(scale: 0.5).combined(with: .opacity))
-            .frame(maxWidth: .infinity)
+            foodSign.frame(maxWidth: .infinity)
 
             Spacer(minLength: 0)
 
@@ -599,13 +628,7 @@ struct CategoryPageView: View {
             // Ghost layout mirrors loadedView structure so emoji lands at the same position on transition.
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                Group {
-                    Image(category.iconName)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: category.iconMaxSize, maxHeight: category.iconMaxSize)
-                }
-                .frame(maxWidth: .infinity)
+                foodSign.frame(maxWidth: .infinity)
                 Spacer(minLength: 0)
                 Text("00")
                     .font(.custom("Cooper Black", size: 148))
@@ -649,10 +672,7 @@ struct CategoryPageView: View {
             Spacer(minLength: 0)
 
             // Food icon — dimmed to signal nothing's open right now
-            Image(category.iconName)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: category.iconMaxSize, maxHeight: category.iconMaxSize)
+            foodSign
                 .grayscale(1)
                 .opacity(0.35)
                 .frame(maxWidth: .infinity)
@@ -660,16 +680,22 @@ struct CategoryPageView: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 10) {
-                Text("NOTHING OPEN")
+                Text(failed ? "COULDN’T CHECK" : "NOTHING OPEN")
                     .font(.custom("Cooper Black", size: 40))
                     .tracking(1)
                     .foregroundStyle(category.onAccentColor)
                     .multilineTextAlignment(.center)
-                Text(category.noResultsText)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(category.onAccentColor.opacity(0.55))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 48)
+                if failed {
+                    Button("Try again") { retry += 1 }
+                        .foregroundStyle(category.onAccentColor)
+                        .buttonStyle(.bordered)
+                } else {
+                    Text(category.noResultsText)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(category.onAccentColor.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 48)
+                }
             }
 
             Spacer(minLength: 0)
@@ -698,27 +724,41 @@ struct CategoryPageView: View {
         Task {
             let result = await DirectionsService.fetch(origin: userLocation, destination: place)
             await MainActor.run {
+                guard selectedPlace?.id == place.id else { return }
                 directionsResult = result
                 isLoadingDirections = false
             }
         }
     }
 
-    private func load() async {
+    private func load(_ id: String) async {
+        lastSearch = nil
         isLoading = true
+        failed = false
+        drawerOpen = false
+        isLoadingDirections = false
         directionsResult = nil
         selectedPlace = nil
-        places = (try? await PlacesService.fetch(category: category, location: userLocation)) ?? []
-        if let closest = places.first {
-            let result = await DirectionsService.fetch(origin: userLocation, destination: closest)
-            await MainActor.run { directionsResult = result }
-        }
-        await MainActor.run {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.75)) {
-                isLoading = false
+        do {
+            let result = try await PlacesService.fetch(category: category, location: userLocation)
+            try Task.checkCancellation()
+            if let closest = result.first {
+                let directions = await DirectionsService.fetch(origin: userLocation, destination: closest)
+                try Task.checkCancellation()
+                directionsResult = directions
             }
-            fireSnapshot()
+            places = result
+            lastSearch = id
+            lastSearchTime = Date()
+        } catch {
+            guard !Task.isCancelled else { return }
+            places = []
+            failed = true
         }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.75)) {
+            isLoading = false
+        }
+        fireSnapshot()
     }
 }
 
@@ -733,6 +773,7 @@ struct DrawerView: View {
     let accentColor: Color
     let directionsResult: DirectionsResult?
     let onSelectPlace: (Place) -> Void
+    let onManageFoods: () -> Void
 
     private let peekH:   CGFloat = 96
     private let drawerH: CGFloat = 510
@@ -752,6 +793,7 @@ struct DrawerView: View {
         accentColor: Color,
         directionsResult: DirectionsResult?,
         onSelectPlace: @escaping (Place) -> Void,
+        onManageFoods: @escaping () -> Void = {},
         startFullyOpen: Bool = false
     ) {
         _isOpen = isOpen
@@ -762,6 +804,7 @@ struct DrawerView: View {
         self.accentColor = accentColor
         self.directionsResult = directionsResult
         self.onSelectPlace = onSelectPlace
+        self.onManageFoods = onManageFoods
         _targetOffset = State(initialValue: startFullyOpen ? 0 : 510 - 96)
     }
 
@@ -877,6 +920,8 @@ struct DrawerView: View {
         .buttonStyle(.plain)
         .padding(.bottom, 8)
 
+        ManageFoodsButton(action: onManageFoods)
+
         // FEATURE FLAG: reviews hidden — set to true to re-enable
         let reviewsEnabled = false
         if reviewsEnabled {
@@ -977,7 +1022,8 @@ struct DrawerView: View {
                 .font(.system(size: 9, weight: .bold))
                 .tracking(3)
                 .foregroundStyle(Color.textDim)
-                .fixedSize()
+                .lineLimit(1)
+                .layoutPriority(1)
             Color.divider.frame(height: 1)
         }
         .padding(.horizontal, 24)
@@ -1055,11 +1101,34 @@ struct DrawerView: View {
 }
 
 
+private struct ManageFoodsButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: "fork.knife")
+                Text("My foods").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .foregroundStyle(Color.textMain)
+            .padding(.horizontal, 24)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Choose, add or remove a food")
+    }
+}
+
 // MARK: - Empty Drawer
 
 private struct EmptyDrawerView: View {
     let category: Category
     let accentColor: Color
+    let failed: Bool
+    let onManageFoods: () -> Void
 
     private let peekH:   CGFloat = 96
     private let drawerH: CGFloat = 510
@@ -1079,7 +1148,7 @@ private struct EmptyDrawerView: View {
             // Peek row
             Button(action: toggle) {
                 HStack {
-                    Text("No open locations within a 15 min walk")
+                    Text(failed ? "Search unavailable" : "No confirmed open spots nearby")
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(Color.textMuted)
                         .lineLimit(1)
@@ -1099,8 +1168,13 @@ private struct EmptyDrawerView: View {
 
             // Expanded content
             VStack(spacing: 0) {
+                ManageFoodsButton {
+                    close()
+                    onManageFoods()
+                }
                 Spacer()
-                Text("We couldn't find anywhere open selling \(category.label.lowercased()) right now. Sorry.")
+                Text(failed ? "We couldn’t check. Try again in a minute." :
+                        "We couldn't find anywhere open selling \(category.label.lowercased()) right now. Sorry.")
                     .font(.system(size: 15))
                     .foregroundStyle(Color.textMuted)
                     .multilineTextAlignment(.center)
@@ -1108,6 +1182,8 @@ private struct EmptyDrawerView: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity)
+            .opacity(isOpen ? 1 : 0)
+            .disabled(!isOpen)
         }
         .frame(height: drawerH)
         .background(Color.drawerBg)
@@ -1146,6 +1222,7 @@ extension CategoryPageView {
         self.userLocation = userLocation
         self.heading = heading
         self.onSnapshot = onSnapshot
+        self.isActive = false
         self._places = State(initialValue: previewPlaces)
         self._isLoading = State(initialValue: false)
         self._directionsResult = State(initialValue: nil)
@@ -1226,6 +1303,12 @@ private let mockBagelPlaces: [Place] = [
 
 #Preview("Bagel – Loaded") {
     CategoryPageView(category: .bagel, userLocation: previewLocation, heading: 30, onSnapshot: { _ in }, previewPlaces: mockBagelPlaces)
+}
+
+#Preview("Dumplings – Waiting for art") {
+    CategoryPageView(category: Category(key: "dumplings", label: "Dumplings"),
+                     userLocation: previewLocation, heading: 30, onSnapshot: { _ in },
+                     previewPlaces: [.mock(name: "Dumpling House", address: "E 14th St")])
 }
 #endif
 

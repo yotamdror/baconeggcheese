@@ -1,31 +1,33 @@
 import Foundation
 import CoreLocation
 
-enum Category: String, CaseIterable, Identifiable {
-    case bec, bagel, pizza
-    var id: String { rawValue }
+struct Category: Codable, Hashable, Identifiable {
+    let key: String
+    let label: String
+    var id: String { key }
 
-    var emoji: String {
-        switch self {
-        case .pizza: return "🍕"
-        case .bagel: return "🥯"
-        case .bec:   return "🥓"
-        }
+    static let bec = Category(key: "bec", label: "BEC")
+    static let bagel = Category(key: "bagel", label: "Bagel")
+    static let pizza = Category(key: "pizza", label: "Pizza")
+    static let originals: [Category] = [.bec, .bagel, .pizza]
+
+    var isValid: Bool {
+        (1...64).contains(key.utf8.count)
+            && key.range(of: #"^[a-z0-9]+(-[a-z0-9]+)*\z"#, options: .regularExpression) != nil
+            && (1...64).contains(label.count)
+            && !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && label.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
-    var label: String {
-        switch self {
-        case .pizza: return "PIZZA"
-        case .bagel: return "BAGEL"
-        case .bec:   return "BEC"
-        }
+    var iconName: String? {
+        Self.originals.contains(self) ? "\(key)-icon" : nil
     }
 
     var moreLabel: String {
         switch self {
-        case .pizza: return "pizza"
         case .bagel: return "bagels"
         case .bec:   return "BEC"
+        default:     return label.lowercased()
         }
     }
 
@@ -34,28 +36,17 @@ enum Category: String, CaseIterable, Identifiable {
         case .pizza: return "triangulating nearest cheese situation…"
         case .bagel: return "locating acceptable schmear within striking distance…"
         case .bec:   return "sniffing out the nearest egg situation…"
+        default:     return "looking for \(label.lowercased())…"
         }
     }
 
     var noResultsText: String {
-        switch self {
-        case .pizza: return "No pizza within a 15 min walk. They might all be closed."
-        case .bagel: return "No bagels within a 15 min walk. They might all be closed."
-        case .bec:   return "No BEC within a 15 min walk. They might all be closed."
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .pizza: return "pizza-icon"
-        case .bagel: return "bagel-icon"
-        case .bec:   return "bec-icon"
-        }
+        "No \(moreLabel) within a 15 min walk. They might all be closed."
     }
 }
 
 struct PlacesResponse: Decodable {
-    let places: [Place]?
+    let places: [Place]
 }
 
 struct Place: Decodable, Identifiable {
@@ -73,7 +64,7 @@ struct Place: Decodable, Identifiable {
 
     var name: String { displayName.text }
     var isOpen: Bool {
-        currentOpeningHours?.openNow ?? regularOpeningHours?.openNow ?? true
+        currentOpeningHours?.openNow ?? regularOpeningHours?.openNow ?? false
     }
 
     func walkingMinutes(from user: CLLocation) -> Int {

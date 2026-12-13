@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { createService } from "../_shared/foodCatalog.ts";
+import { createCatalogHandler } from "./handler.ts";
+
+const origin = "https://local.invalid";
+const config = { salt: "a".repeat(40), apiKey: "dummy", model: "test" };
+const ramen = { key: "ramen", label: "Ramen", search: "ramen", artwork: null };
+function req(payload: unknown) {
+  return new Request(origin, {
+    method: "POST",
+    headers: { "x-real-ip": "192.0.2.1" },
+    body: JSON.stringify(payload),
+  });
+}
+function stub(call: (path: string, body: Record<string, string>) => unknown) {
+  return createService(origin, "service", (url, init) => {
+    const path = new URL(url.toString()).pathname.split("/").at(-1)!;
+    assert.equal(
+      new Headers(init?.headers).get("authorization"),
+      "Bearer service",
+    );
+    const args = init?.body ? JSON.parse(String(init.body)) : {};
+    return Promise.resolve(Response.json(call(path, args)));
+  });
+}
+
+Deno.test("known names and approved artwork never need AI or paid reservations", async () => {
+  const calls: string[] = [];
+  const db = stub((path, args) => {
+    calls.push(path);
+    assert.equal(path, "food_by_name");
+    return args.p_name === "bec"
+      ? { key: "bec", label: "BEC", search: "bacon egg and cheese" }
+      : {
+        key: "dumplings",
+        label: "Dumplings",
+        search: "dumplings",
+        artwork: "v1/dumplings/approved.png",
+      };
+  });
+  const handler = createCatalogHandler({ ...config, db, apiKey: "" });
+  const art = await (await handler(req({ name: " DumPLINGS " }))).json();
+  assert.deepEqual(art, {
+    key: "dumplings",
+    label: "Dumplings",
+    artStatus: "ready",
+    imageURL: origin +
+      "/storage/v1/object/public/food-art/v1/dumplings/approved.png",
+  });
+  assert.equal((await (await handler(req({ name: "BEC" }))).json()).key, "bec");
+  assert.equal(calls.length, 2);
+});
+
+Deno.test("new food reserves before classification; status is read-only", async () => {
+  const calls: string[] = [];
+  const db = stub((path, args) => {
+    calls.push(path);
+    if (path === "food_by_name") return null;
+    assert(!JSON.stringify(args).includes("192.0.2.1"));
+    switch (path) {
+      case "food_resolve_reserve":
+        assert.match(args.p_requester, /^[a-f0-9]{64}$/);
+        return true;
+      case "food_register":
+        assert.match(args.p_digest, /^[a-f0-9]{64}$/);
+        assert.equal(args.p_key, "ramen");
+        return ramen;
+      case "food_art_request":
+        return { status: "queued", path: null };
+      case "food_catalog":
+        return [ramen];
+      case "food_art_status":
+        return { status: "ready", path: "v3/ramen/9-4.png" };
+    }
+    throw new Error("unexpected call");
+  });
+  const handler = createCatalogHandler({
+    ...config,
+    db,
+    resolve: ({ name }) => {
+      assert.equal(name, "ramen noodles");
+      calls.push("resolve");
+      return Promise.resolve(ramen);
+    },
+  });
+  const initial = await handler(req({ name: "ramen noodles" }));
+  assert.deepEqual(await initial.json(), {
+    key: "ramen",
+    label: "Ramen",
+    artStatus: "queued",
+    imageURL: null,
+  });
+  const next = await handler(req({ key: "ramen" }));
+  assert.equal(
+    (await next.json()).imageURL,
+    origin + "/storage/v1/object/public/food-art/v3/ramen/9-4.png",
+  );
+  assert.deepEqual(calls, [
+    "food_by_name",
+    "food_resolve_reserve",
+    "resolve",
+    "food_register",
+    "food_art_request",
+    "food_catalog",
+    "food_art_status",
+  ]);
+});
+
+Deno.test("invalid or over-budget requests cannot enqueue or call the classifier", async () => {
+  let calls = 0;
+  const db = stub((path) => {
+    calls++;
+    return path === "food_by_name" ? null : false;
+  });
+  const handle = createCatalogHandler({
+    ...config,
+    db,
+    resolve: () => {
+      throw new Error("should never run");
+    },
+  });
+  assert.equal(
+    (await handle(req({ name: "ramen", latitude: 40 }))).status,
+    400,
+  );
+  assert.equal((await handle(req({ key: "../../" }))).status, 400);
+  assert.equal((await handle(req({ name: "" }))).status, 422);
+  assert.equal(calls, 0);
+  assert.equal((await handle(req({ name: "pastry" }))).status, 429);
+  assert.equal(calls, 2);
+});
+
+Deno.test("queue errors, bad paths and image limits preserve search", async () => {
+  for (
+    const state of [null, { status: "ready", path: "https://other.invalid" }, {
+      status: "limited",
+      path: null,
+    }]
+  ) {
+    const db = stub((path) => {
+      if (path === "food_by_name") return ramen;
+      if (state === null) throw new Error("not available");
+      return state;
+    });
+    const result = await createCatalogHandler({ ...config, db })(
+      req({ name: "ramen" }),
+    );
+    assert.deepEqual(await result.json(), {
+      key: "ramen",
+      label: "Ramen",
+      artStatus: "fallback",
+      imageURL: null,
+    });
+  }
+});

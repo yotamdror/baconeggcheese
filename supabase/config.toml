@@ -1,6 +1,4 @@
-[project]
-# Set these to your Supabase project values
-# project_id = "your-project-id"
+project_id = "bec"
 
 [functions.places-proxy]
 verify_jwt = false  # Public endpoint — iOS app calls without user auth
@@ -10,3 +8,9 @@ verify_jwt = false  # Public endpoint — iOS app calls without user auth
 
 [functions.submit-feedback]
 verify_jwt = false  # Public endpoint — iOS app calls without user auth
+
+[functions.food-catalog]
+verify_jwt = false  # Native app without accounts. Daily quotas live in Postgres.
+
+[functions.food-art-worker]
+verify_jwt = false  # Authenticated inside the handler with FOOD_WORKER_SECRET.

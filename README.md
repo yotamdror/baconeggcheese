@@ -1,6 +1,14 @@
 # BEC
 
-Three things — bacon egg and cheese, bagel, pizza. The foods you want the closest open version of, at any hour, without thinking about it. BEC finds the nearest one that's actually open right now and tells you how to get there in Manhattan terms: not "7 min walk · northeast," but "two blocks downtown, one avenue east."
+BEC opens with bacon egg and cheese, bagel and pizza. Swipe to a food for one nearby open spot and directions in Manhattan terms, like “two blocks downtown, one avenue east.”
+
+### My foods (unreleased)
+
+Pull up the drawer and choose **My foods** to add a dish or cuisine. Each addition gets its own swipe page on that phone. Removing a page leaves the shared artwork intact. The three originals stay bundled.
+
+The catalog recognizes 20 foods before any AI calls, including the three originals and the approved dumplings illustration. Additional drawings use four references and one food per job. Search can start as soon as the catalog identifies the food. A Cooper Black sign holds the place of the drawing while the worker runs or when artwork is unavailable.
+
+See [Food catalog setup and tests](supabase/FOOD_ART.md) for the database, API contracts, privacy checks and opt-in spending limits.
 
 ## The problem
 
@@ -97,17 +105,7 @@ one avenue east
 
 ### 4. Search strategy by category
 
-Not all food categories map cleanly to Google place types. The Places API (New) has accurate types for `pizza_restaurant` and `bagel_shop`, so those use a nearby search ranked by distance. BEC ("bacon egg and cheese") is a menu item, not a place category — searching by type returns breakfast restaurants, not bodegas. A text search on "bacon egg and cheese" works better:
-
-```typescript
-// supabase/functions/places-proxy/index.ts
-const textQueries = { bec: "bacon egg and cheese", bagel: "bagel" };
-const data = textQueries[category]
-  ? await searchByText(textQueries[category], latitude, longitude)
-  : await searchByType(category, latitude, longitude);
-```
-
-Reviews are filtered to only surface ones that mention the actual product — a bagel shop review that never says "bagel" gets dropped, and a BEC review needs both "egg" and "cheese" to qualify.
+Pizza uses Google Nearby Search for `pizza_restaurant`. BEC and bagel use Text Search. For personal foods the server looks up a registered category ID and uses the corresponding search term. It filters custom matches to confirmed open places within 1,200 meters straight-line distance. A walking route can be longer. Reviews are omitted from custom searches.
 
 ## Architecture
 
@@ -122,7 +120,7 @@ iPhone (SwiftUI)
                               Rate limiting · block math · hours labels · usage logging
 ```
 
-The Supabase edge functions act as an authenticated proxy: API keys stay off the device, per-IP rate limiting is enforced, and the block math runs server-side so the Swift client stays simple. Usage events log the category and a rounded coordinate (3 decimal places ≈ 111 m precision) with no user identity attached.
+The phone uses account-free Supabase endpoints. API keys and block calculations stay on the server. The places proxy records category and result count for built-in searches only. Earlier builds attempted to log rounded coordinates. This change leaves existing records untouched. The private artwork worker requires its own secret.
 
 ## QA tooling
 
