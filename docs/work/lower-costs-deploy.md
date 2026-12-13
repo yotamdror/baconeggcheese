@@ -22,6 +22,18 @@ Rules for whoever runs this:
 2. `supabase migration list`. Expect the first three (`20260425…`, `20260531…`, `20260601…`)
    applied remotely. **STOP** and show the owner the list if the remote has a migration that is
    not in `supabase/migrations/`, or if any of the six `20261213…` files is already applied.
+   **If `20260601000000_anon_insert_policies` shows as not applied** (seen on 13 December): the
+   deployed `places-proxy` and `submit-feedback` already write with the anon key, which only
+   works if its policies exist, so it was most likely applied by hand. Check, read-only:
+   ```sql
+   select tablename, policyname, roles, cmd from pg_policies
+   where schemaname = 'public' and tablename in ('feedback', 'usage_events');
+   select conname from pg_constraint where conrelid = 'public.feedback'::regclass;
+   ```
+   If both `anon insert` policies (role `anon`, cmd `INSERT`) and `feedback_message_length`
+   exist, record it without running it:
+   `supabase migration repair --status applied 20260601000000`, then rerun
+   `supabase migration list`. If any piece is missing, **STOP**: do not push.
 3. `supabase db push --dry-run`. It should list exactly the six `20261213…` migrations.
    **STOP**: show the list to the owner. On a yes, `supabase db push`.
    If `20261213050000_food_library.sql` stops with `Curated alias conflict`, **STOP**.
