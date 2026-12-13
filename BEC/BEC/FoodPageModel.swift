@@ -104,7 +104,9 @@ final class FoodPageModel: ObservableObject {
         if origin != self.origin { invalidate(for: origin) }
         let key = SearchKey(generation: origin.generation, retry: retry)
         if isFresh(key) { return }
-        if let inFlight, inFlight.key == key {
+        // Join work already under way, unless it was cancelled (the page went
+        // inactive mid-search): joining that would leave the page loading.
+        if let inFlight, inFlight.key == key, !inFlight.task.isCancelled {
             await inFlight.task.value
             return
         }
@@ -113,7 +115,7 @@ final class FoodPageModel: ObservableObject {
         }
         // Check again before spending: another activation may have finished.
         guard !Task.isCancelled, self.origin == origin, !isFresh(key) else { return }
-        if let inFlight, inFlight.key == key {
+        if let inFlight, inFlight.key == key, !inFlight.task.isCancelled {
             await inFlight.task.value
             return
         }
@@ -124,7 +126,7 @@ final class FoodPageModel: ObservableObject {
         } onCancel: {
             task.cancel()
         }
-        if inFlight?.key == key { inFlight = nil }
+        if inFlight?.task == task { inFlight = nil }
     }
 
     /// A deliberate retry after a failure. The page's task id includes `retry`.

@@ -303,7 +303,12 @@ struct MainView: View {
                 .frame(width: 0, height: 0)
             #endif
 
-            TabView(selection: $menu.selected) {
+            // Mark the swipe in the same update as the selection, so the page
+            // that becomes active already waits to settle before searching.
+            TabView(selection: Binding(
+                get: { menu.selected },
+                set: { hasSwiped = true; menu.selected = $0 }
+            )) {
                 ForEach(menu.tabs, id: \.self) { tab in
                     CategoryPageView(
                         category: tab.category,

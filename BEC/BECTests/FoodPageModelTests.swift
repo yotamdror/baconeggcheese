@@ -118,6 +118,22 @@ struct FoodPageModelTests {
         #expect(transport.body("places-proxy")["category"] as? String == "pizza")
     }
 
+    @Test func comingBackMidSearchStartsAFreshSearchInsteadOfHanging() async {
+        transport.delays["places-proxy"] = .milliseconds(150)
+        let model = makeModel()
+        let origin = Origin.device(Self.timesSquare, generation: 1)
+        // The app goes inactive while the search is out, then comes straight back.
+        let first = Task { await model.activate(origin: origin) }
+        try? await Task.sleep(for: .milliseconds(30))
+        first.cancel()
+        await model.activate(origin: origin)
+        await first.value
+        await model.waitForRoute()
+        // The cancelled search was already sent and may be billed; the page still loads.
+        #expect(transport.count("places-proxy") == 2)
+        #expect(model.phase == .loaded)
+    }
+
     @Test func tappingAListedAlternateRoutesOnlyThatWalk() async throws {
         let model = makeModel()
         await model.activate(origin: .device(Self.timesSquare, generation: 1))
