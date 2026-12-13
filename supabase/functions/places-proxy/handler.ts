@@ -20,7 +20,9 @@ import { computeHoursLabel } from "../_shared/hours.ts";
 interface Dependencies extends GoogleDeps {
   lookupFood: (key: string) => Promise<{ key: string; search: string } | null>;
   supabaseUrl: string;
-  anonKey: string;
+  // Service-role key for the usage_events insert. The table only admits the
+  // service role (its June anon-insert policy was never applied).
+  usageKey: string;
   timeoutMs?: number;
 }
 
@@ -223,7 +225,7 @@ async function logUsageEvent(
   category: string,
   resultCount: number,
 ) {
-  if (!deps.supabaseUrl || !deps.anonKey) return;
+  if (!deps.supabaseUrl || !deps.usageKey) return;
   try {
     const res = await (deps.fetcher ?? fetch)(
       `${deps.supabaseUrl}/rest/v1/usage_events`,
@@ -231,8 +233,8 @@ async function logUsageEvent(
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          apikey: deps.anonKey,
-          Authorization: `Bearer ${deps.anonKey}`,
+          apikey: deps.usageKey,
+          Authorization: `Bearer ${deps.usageKey}`,
           Prefer: "return=minimal",
         },
         body: JSON.stringify({ category, result_count: resultCount }),

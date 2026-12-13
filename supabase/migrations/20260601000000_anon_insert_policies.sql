@@ -1,16 +1,13 @@
--- DB-level enforcement so anon inserts via REST API can't bypass edge function limits
-alter table feedback add constraint feedback_message_length
-  check (char_length(message) <= 2000);
-
--- Allow edge functions to use the anon key instead of service_role for inserts
-create policy "anon insert"
-  on feedback
-  for insert
-  to anon
-  with check (true);
-
-create policy "anon insert"
-  on usage_events
-  for insert
-  to anon
-  with check (true);
+-- Intentionally empty.
+--
+-- This file used to add "anon insert" policies (with check (true)) on feedback
+-- and usage_events, plus a 2,000-character check on feedback.message. It was
+-- never applied to production (checked read-only on 13 December 2026: only the
+-- "service role only" policies exist). The owner chose to keep both tables
+-- closed to the public key, so places-proxy and submit-feedback write with the
+-- service-role key instead, which those policies already allow. submit-feedback
+-- still rejects messages over 2,000 characters itself.
+--
+-- Kept as a no-op so migration history stays in order: db push records it
+-- without changing anything.
+select 1;

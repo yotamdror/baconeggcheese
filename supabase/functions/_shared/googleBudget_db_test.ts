@@ -106,7 +106,7 @@ Deno.test({
       const handle = createPlacesHandler({
         googleKey: "test-google-key",
         supabaseUrl: "",
-        anonKey: "",
+        usageKey: "",
         lookupFood: () => Promise.resolve(null),
         fetcher,
         guard: createGuard({ reserve: reserveVia(sql) }),

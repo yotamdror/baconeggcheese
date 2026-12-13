@@ -41,7 +41,7 @@ function fixture(
     ...options,
     googleKey: "test-google",
     supabaseUrl: "https://example.invalid",
-    anonKey: "test-anon",
+    usageKey: "test-service",
     lookupFood: (key) => {
       lookups.push(key);
       if (key === "unavailable") throw new Error("lookup failed");

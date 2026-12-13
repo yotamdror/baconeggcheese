@@ -253,7 +253,7 @@ function handlers(
     places: createPlacesHandler({
       ...deps,
       supabaseUrl: "",
-      anonKey: "",
+      usageKey: "",
       lookupFood: (key) => Promise.resolve({ key, search: key }),
     }),
     directions: createDirectionsHandler(deps),
