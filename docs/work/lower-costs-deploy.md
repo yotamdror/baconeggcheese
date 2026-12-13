@@ -19,26 +19,20 @@ Rules for whoever runs this:
    `supabase --version` (install with `brew install supabase/tap/supabase` if missing).
    **STOP** if not logged in: the owner runs `supabase login`.
    Then `supabase link --project-ref zpstulodssnymskvjuya`.
-2. `supabase migration list`. Expect the first three (`20260425…`, `20260531…`, `20260601…`)
-   applied remotely. **STOP** and show the owner the list if the remote has a migration that is
-   not in `supabase/migrations/`, or if any of the six `20261213…` files is already applied.
-   **If `20260601000000_anon_insert_policies` shows as not applied** (seen on 13 December): the
-   deployed `places-proxy` and `submit-feedback` already write with the anon key, which only
-   works if its policies exist, so it was most likely applied by hand. Check, read-only:
-   ```sql
-   select tablename, policyname, roles, cmd from pg_policies
-   where schemaname = 'public' and tablename in ('feedback', 'usage_events');
-   select conname from pg_constraint where conrelid = 'public.feedback'::regclass;
-   ```
-   If both `anon insert` policies (role `anon`, cmd `INSERT`) and `feedback_message_length`
-   exist, record it without running it:
-   `supabase migration repair --status applied 20260601000000`, then rerun
-   `supabase migration list`. If any piece is missing, **STOP**: do not push.
-3. `supabase db push --dry-run`. It should list exactly the six `20261213…` migrations.
-   **STOP**: show the list to the owner. On a yes, `supabase db push`.
+2. `supabase migration list`. Expect `20260425…` and `20260531…` applied remotely and
+   nothing remote-only. **STOP** and show the owner the list if the remote has a migration that
+   is not in `supabase/migrations/`, or if any of the six `20261213…` files is already applied.
+   `20260601000000_anon_insert_policies` was never applied (checked read-only on 13 December)
+   and is now an intentional no-op (`select 1`): the owner chose to keep `feedback` and
+   `usage_events` closed to the public key. `places-proxy` and `submit-feedback` now write with
+   the service-role key, which the existing "service role only" policies allow.
+3. `supabase db push --dry-run`. It should list exactly seven: the `20260601…` no-op and the six
+   `20261213…` migrations. **STOP**: show the list to the owner. On a yes, `supabase db push`.
    If `20261213050000_food_library.sql` stops with `Curated alias conflict`, **STOP**.
    Afterwards, in Storage, confirm the new `food-art` (public read) and `food-art-references`
    (private) buckets exist and no other policy lets anonymous users write to them.
+   Also confirm the two tables are still closed (expect only "service role only" on each):
+   `select tablename, policyname from pg_policies where schemaname = 'public' and tablename in ('feedback', 'usage_events');`
 4. In the dashboard SQL editor, check that everything new is off and every paid limit is zero:
    ```sql
    select operation, enabled from public.google_budget_operations order by 1;
@@ -51,7 +45,7 @@ Rules for whoever runs this:
    Then: `supabase secrets set ROUTE_TOKEN_SECRET="$(openssl rand -base64 48)"`.
 6. Deploy, one at a time, stopping at the first error:
    ```sh
-   for f in geocode-proxy directions-proxy maps-proxy places-proxy spot-proxy food-catalog food-art-worker; do
+   for f in geocode-proxy directions-proxy maps-proxy places-proxy spot-proxy food-catalog food-art-worker submit-feedback; do
      supabase functions deploy "$f" --project-ref zpstulodssnymskvjuya --no-verify-jwt || break
    done
    ```
@@ -73,7 +67,19 @@ Rules for whoever runs this:
    curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/food-art-worker
    # 403
    ```
-   Then in SQL: `select * from public.google_usage_daily order by day desc limit 10;` shows rows.
+   ```sh
+   curl -s -X POST $U/submit-feedback -H 'content-type: application/json' \
+     -d '{"message":"Deploy smoke test, please ignore","app_version":"deploy"}'
+   # {"ok":true}
+   ```
+   Then in SQL, each shows a fresh row:
+   ```sql
+   select * from public.google_usage_daily order by day desc limit 10;
+   select created_at, category, result_count from public.usage_events order by id desc limit 3;
+   select created_at, message from public.feedback order by id desc limit 3;
+   ```
+   Before this deploy, `usage_events` and `feedback` may show no rows since early June: the
+   functions deployed then wrote with the public key and were refused.
 8. **STOP**: the owner opens the App Store BEC app on the phone: BEC, bagel and pizza load, the
    drawer opens, the map shows. If anything is wrong, roll back per `supabase/GOOGLE_BUDGET.md`
    ("Deploy and roll back") by redeploying the affected function from `main`.
