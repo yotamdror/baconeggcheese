@@ -1,6 +1,8 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
   attributionsOf,
+  deniedResponse,
+  GoogleDenied,
   type GoogleDeps,
   jsonError,
   jsonOk,
@@ -107,7 +109,8 @@ export function createGeocodeHandler(
         timeoutMs: deps.timeoutMs ?? 8000,
       }, readResults);
       return jsonOk({ results });
-    } catch {
+    } catch (error) {
+      if (error instanceof GoogleDenied) return deniedResponse(error, FAILED);
       console.error("geocode-proxy: upstream failure");
       return jsonError(FAILED, 502, "upstream_failed");
     } finally {

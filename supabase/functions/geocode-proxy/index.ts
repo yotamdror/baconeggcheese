@@ -6,5 +6,6 @@ Deno.serve(createGeocodeHandler({
   ...googleBackend(
     Deno.env.get("SUPABASE_URL") ?? "",
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    Deno.env.get("GOOGLE_GUARD_FAIL_CLOSED") === "1",
   ),
 }));

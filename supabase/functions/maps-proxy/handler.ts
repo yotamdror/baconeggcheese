@@ -1,6 +1,8 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
   CORS_HEADERS,
+  deniedResponse,
+  GoogleDenied,
   type GoogleDeps,
   jsonError,
   preflight,
@@ -120,7 +122,8 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
           timeoutMs,
         }, readPolyline);
       } catch {
-        // No route: fall back to a marker-only map.
+        // No route (failed, or denied by the guard): a marker-only map.
+        // The tile is reserved and guarded on its own below.
       }
       const image = await google.call({
         sku: "static_maps",
@@ -135,7 +138,8 @@ export function createMapsHandler(deps: GoogleDeps & { timeoutMs?: number }) {
           "Cache-Control": "public, max-age=300",
         },
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof GoogleDenied) return deniedResponse(error, FAILED);
       console.error("maps-proxy: upstream failure");
       return jsonError(FAILED, 502, "upstream_failed");
     } finally {

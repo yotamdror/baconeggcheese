@@ -3,6 +3,13 @@
 // provider bodies or raw errors: all of them can hold coordinates or secrets.
 import { createService } from "./foodCatalog.ts";
 import {
+  createGuard,
+  GoogleDenied,
+  type Guard,
+  reserveVia,
+  unguarded,
+} from "./googleBudget.ts";
+import {
   background,
   clientBucket,
   errorClass,
@@ -41,14 +48,18 @@ export interface GoogleDeps {
   clock?: () => number;
   // Aggregate counts, written after the response. Optional.
   meter?: MeterSink;
+  // Shared spend guard. Absent: only legacy operations may dispatch.
+  guard?: Guard;
 }
 
-// Service-role access for the counters. index.ts passes env values in.
-// Missing configuration leaves the proxies working without counts.
+// Service-role access for counters and reservations. index.ts passes env
+// values in. Without service configuration there are no counts and the
+// guard is unavailable: legacy paths keep working unless failClosed.
 export function googleBackend(
   supabaseUrl: string,
   serviceKey: string,
-): Pick<GoogleDeps, "meter"> {
+  failClosed = false,
+): Pick<GoogleDeps, "meter" | "guard"> {
   try {
     const db = createService(
       supabaseUrl,
@@ -62,12 +73,27 @@ export function googleBackend(
           ]),
         }),
     );
-    return { meter: meterSink(db) };
+    return {
+      meter: meterSink(db),
+      guard: createGuard({ reserve: reserveVia(db), failClosed }),
+    };
   } catch {
     console.warn("Google usage counts disabled: no service configuration");
-    return {};
+    return { guard: createGuard({ failClosed }) };
   }
 }
+
+// 429 for a cap (with Retry-After), 503 for a switch or a broken guard.
+// Never an empty or "closed" answer.
+export function deniedResponse(denied: GoogleDenied, error: string) {
+  return denied.status === 429
+    ? jsonError("Too many requests", 429, denied.code, {
+      "Retry-After": String(denied.retryAfter),
+    })
+    : jsonError(error, 503, denied.code);
+}
+
+export { GoogleDenied };
 
 export function jsonError(
   error: string,
@@ -164,16 +190,29 @@ export type Reader<T> = (
 ) => Promise<{ outcome: "success" | "empty"; value: T }>;
 
 // One phone request. Every outbound Google call goes through `call`, which
-// applies a timeout, refuses redirects, never retries and counts an attempt
-// plus its outcome. `flush` hands the counts to the meter in the background.
+// reserves a unit immediately before the fetch, applies a timeout, refuses
+// redirects, never retries and counts the attempt and its outcome (or the
+// denial). `flush` hands the counts to the meter in the background.
 export function startGoogle(deps: GoogleDeps, req: Request) {
   const fetcher = deps.fetcher ?? fetch;
+  const guard = deps.guard ?? unguarded;
   const clock = deps.clock ?? Date.now;
   const client = clientBucket(req);
   const events: MeterEvent[] = [];
   return {
     async call<T>(spec: CallSpec, read: Reader<T>): Promise<T> {
       const labels = { sku: spec.sku, operation: spec.operation, client };
+      try {
+        await guard(spec.sku, spec.operation);
+      } catch (error) {
+        events.push({
+          ...labels,
+          outcome: "denied",
+          status_class: "none",
+          latency: "none",
+        });
+        throw error;
+      }
       events.push({
         ...labels,
         outcome: "attempt",

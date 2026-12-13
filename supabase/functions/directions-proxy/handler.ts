@@ -1,5 +1,7 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
+  deniedResponse,
+  GoogleDenied,
   type GoogleDeps,
   jsonError,
   jsonOk,
@@ -104,7 +106,8 @@ export function createDirectionsHandler(
       }, readLegacyRoute);
       if (!result) return jsonError("No route found", 404, "no_route");
       return jsonOk(result);
-    } catch {
+    } catch (error) {
+      if (error instanceof GoogleDenied) return deniedResponse(error, FAILED);
       console.error("directions-proxy: upstream failure");
       return jsonError(FAILED, 502, "upstream_failed");
     } finally {

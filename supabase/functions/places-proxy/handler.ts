@@ -1,6 +1,8 @@
 import { checkRateLimit } from "../_shared/rateLimit.ts";
 import {
   attributionsOf,
+  deniedResponse,
+  GoogleDenied,
   type GoogleDeps,
   jsonError,
   jsonOk,
@@ -254,7 +256,11 @@ export function createPlacesHandler(deps: Dependencies) {
       if (!custom) void logUsageEvent(deps, category, places.length);
 
       return jsonOk({ places });
-    } catch {
+    } catch (error) {
+      // A denial is never an empty list: the phone must not show "closed".
+      if (error instanceof GoogleDenied) {
+        return deniedResponse(error, "Place search unavailable");
+      }
       // Don't log the request or upstream response: both can contain coordinates.
       return jsonError("Place search unavailable", 502, "upstream_failed");
     } finally {
