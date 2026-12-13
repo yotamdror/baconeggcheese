@@ -51,7 +51,7 @@ struct FoodPageModelTests {
         transport.defaults["maps-proxy"] = .init(body: Self.png, headers: ["Content-Type": "image/png"])
     }
 
-    func makeModel(_ category: Category = .bec) -> FoodPageModel {
+    func makeModel(_ category: BEC.Category = .bec) -> FoodPageModel {
         let clock = self.clock
         return FoodPageModel(category: category, services: .using(transport), now: { clock.date })
     }
