@@ -29,12 +29,12 @@ struct SavedSpot: Codable, Hashable, Identifiable {
             && (categoryKey.map { Category(key: $0, label: "x").isValid } ?? true)
     }
 
-    /// "Bagel · saved Dec 13", built from local metadata only.
+    /// "Bagel • saved Dec 13", built from local metadata only.
     static func defaultNickname(foodLabel: String?, savedAt: Date) -> String {
         let day = savedAt.formatted(.dateTime.month(.abbreviated).day())
         let food = foodLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = (food?.isEmpty == false ? food! : "Spot")
-        return String("\(prefix) · saved \(day)".prefix(maxNickname))
+        return String("\(prefix) • saved \(day)".prefix(maxNickname))
     }
 
     static func cleanNickname(_ value: String) -> String? {

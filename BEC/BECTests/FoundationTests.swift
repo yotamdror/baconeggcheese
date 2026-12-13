@@ -181,12 +181,12 @@ struct SavedSpotsTests {
     @Test func savesOnceWithALocalNicknameAndSurvivesRestart() throws {
         try withStore { store, defaults in
             let spot = try #require(store.save(placeID: "ChIJ1", food: bagel, now: dec13))
-            #expect(spot.nickname.hasPrefix("Bagel · saved "))
+            #expect(spot.nickname.hasPrefix("Bagel • saved "))
             #expect(spot.categoryKey == "bagel")
             store.save(placeID: "ChIJ1", food: .pizza, now: dec13)
             #expect(store.spots.count == 1 && store.spots[0].categoryKey == "bagel")
             store.save(placeID: "ChIJ2", food: nil, now: dec13)
-            #expect(store.spots.first?.nickname.hasPrefix("Spot · saved ") == true)
+            #expect(store.spots.first?.nickname.hasPrefix("Spot • saved ") == true)
 
             let restored = SavedSpotsStore(defaults: defaults)
             #expect(restored.spots == store.spots)
