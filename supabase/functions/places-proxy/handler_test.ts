@@ -205,7 +205,10 @@ Deno.test("distinguish successful empty searches from upstream errors", async ()
     "chopped-cheese",
   );
   assert.equal(failure.status, 502);
-  assert.deepEqual(await failure.json(), { error: "Place search unavailable" });
+  assert.deepEqual(await failure.json(), {
+    error: "Place search unavailable",
+    code: "upstream_failed",
+  });
 });
 
 Deno.test("limit requests before catalog lookup and Google search", async () => {
