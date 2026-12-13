@@ -19,7 +19,17 @@ type Job = {
   version: number;
   prompt: string;
   attempt: number;
+  // Reviewed catalog subject. NULL or absent (older database): use the key.
+  subject?: string | null;
 };
+
+// The drawing subject comes from the canonical catalog row, never from an
+// alias or the request. The same subject drives the edit and the review.
+function subject(job: Job) {
+  return typeof job.subject === "string" && job.subject
+    ? job.subject
+    : job.key.replaceAll("-", " ");
+}
 
 function authorized(req: Request, secret: string) {
   if (secret.length < 32) return false;
@@ -59,7 +69,7 @@ export function createWorker(
         let bytes: Uint8Array;
         try {
           bytes = await generate({
-            dish: job.key.replaceAll("-", " "),
+            dish: subject(job),
             prompt: job.prompt,
             promptVersion: job.version,
             references,

@@ -263,3 +263,59 @@ Deno.test("a failed classification is still metered before the 503", async () =>
     "food_usage_record",
   ]);
 });
+
+Deno.test("adding Thai with an editorial drawing needs no new client, classifier or generation", async () => {
+  // The catalog row as migration 20261213050000 adds it, plus a reviewed
+  // override set in staging through the existing artwork field.
+  const thai = {
+    key: "thai",
+    label: "Thai",
+    search: "Thai restaurant",
+    artwork: "v1/thai/approved.png",
+    art_subject: "pad thai",
+  };
+  for (const name of ["Thai", "thai food", " THAI "]) {
+    const calls: string[] = [];
+    const db = stub((path, args) => {
+      calls.push(path);
+      assert.equal(path, "food_by_name");
+      assert.equal(args.p_name, name.trim().toLowerCase());
+      return thai;
+    });
+    let classifications = 0;
+    const handler = createCatalogHandler({
+      ...config,
+      db,
+      resolve: () => {
+        classifications++;
+        return Promise.resolve(null);
+      },
+    });
+    const response = await handler(req({ name }));
+    assert.equal(response.status, 200);
+    // The unchanged v1 page shape: the phone saves key and label, searches by
+    // key through places-proxy and loads the image URL.
+    assert.deepEqual(await response.json(), {
+      key: "thai",
+      label: "Thai",
+      artStatus: "ready",
+      imageURL: origin +
+        "/storage/v1/object/public/food-art/v1/thai/approved.png",
+    });
+    assert.equal(classifications, 0);
+    // One catalog read. No food_art_request, so no queue or generation work;
+    // the subject and search term never leave the server.
+    assert.deepEqual(calls, ["food_by_name"]);
+  }
+  // A second phone polling by key reads the same drawing, still read-only.
+  const calls: string[] = [];
+  const db = stub((path) => {
+    calls.push(path);
+    return path === "food_catalog" ? [thai] : null;
+  });
+  const page = await createCatalogHandler({ ...config, db })(
+    req({ key: "thai" }),
+  );
+  assert.equal((await page.json()).artStatus, "ready");
+  assert.deepEqual(calls, ["food_catalog"]);
+});
