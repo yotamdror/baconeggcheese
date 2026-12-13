@@ -40,9 +40,22 @@ struct Category: Codable, Hashable, Identifiable {
         }
     }
 
-    var noResultsText: String {
-        "No \(moreLabel) within a 15 min walk. They might all be closed."
+    /// "bagel", "pizza", "BEC" or a personal food in lower case.
+    var spotLabel: String {
+        switch self {
+        case .bec: return "BEC"
+        case .bagel: return "bagel"
+        default: return label.lowercased()
+        }
     }
+
+    // The custom radius is straight-line distance and built-in Text Search only
+    // biases toward it, so never promise a particular walking time here.
+    var noResultsText: String {
+        "No open \(spotLabel) spots found nearby."
+    }
+
+    static let searchFailedText = "Couldn’t check right now. Try again in a minute."
 }
 
 struct PlacesResponse: Decodable {
@@ -61,11 +74,24 @@ struct Place: Decodable, Identifiable {
     let regularOpeningHours: Hours?
     let highlightedReview: Review?
     let reviews: [Review]?
+    /// Third-party credits Google returns with this place. Shown with its content.
+    let attributions: [ProviderAttribution]?
+    /// spot-proxy only: false when neither current nor regular hours exist.
+    let hoursKnown: Bool?
 
     var name: String { displayName.text }
-    var isOpen: Bool {
-        currentOpeningHours?.openNow ?? regularOpeningHours?.openNow ?? false
+
+    enum OpenState: Equatable { case open, closed, unknown }
+
+    /// Explicit current hours win, even over regular hours that say open.
+    /// Regular hours fill in only when current status is missing.
+    var openState: OpenState {
+        if let now = currentOpeningHours?.openNow { return now ? .open : .closed }
+        if let regular = regularOpeningHours?.openNow { return regular ? .open : .closed }
+        return .unknown
     }
+
+    var isOpen: Bool { openState == .open }
 
     func walkingMinutes(from user: CLLocation) -> Int {
         let dest = CLLocation(latitude: location.latitude, longitude: location.longitude)

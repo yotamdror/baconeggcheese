@@ -31,8 +31,8 @@ struct AboutView: View {
 
                 VStack(alignment: .leading, spacing: 14) {
                     aboutLine("People often wonder — where should I get a slice, a bagel, a bacon egg and cheese? You don't think so hard and we keep things simple.")
-                    aboutLine("This app was built for and tested in NYC, and will only search for open options within a 15 min walk.")
-                    aboutLine("Good luck finding a BEC a 15 min walk away at 2am in Islamabad...")
+                    aboutLine("This app was built for and tested in NYC, and only looks for spots that are open right now and close enough to walk to.")
+                    aboutLine("Good luck finding a BEC within walking distance at 2am in Islamabad...")
                     aboutLine("Bing Bong.")
                 }
                 .padding(.horizontal, 36)
