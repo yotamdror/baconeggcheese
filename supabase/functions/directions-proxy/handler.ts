@@ -12,6 +12,7 @@ import {
   startGoogle,
   validLatLng,
 } from "../_shared/google.ts";
+import { signRouteToken } from "../_shared/routeToken.ts";
 
 const DIRECTIONS_URL = "https://maps.googleapis.com/maps/api/directions/json";
 const MISSING =
@@ -58,23 +59,64 @@ export async function readDirections(res: Response) {
   throw new Error("Directions API error");
 }
 
-const readLegacyRoute: Reader<
-  { durationMinutes: number; blockDescription: string } | null
-> = async (res) => {
-  const { route } = await readDirections(res);
-  if (!route) return { outcome: "empty", value: null };
-  const leg = route.legs[0];
+// Minutes and blocks for one leg. Shared by the legacy and v2 answers.
+function summarizeLeg(leg: { duration: { value: number }; steps?: Step[] }) {
   const durationMinutes = Math.max(1, Math.round(leg.duration.value / 60));
   const blockDescription = buildBlockDescription(leg.steps ?? []);
   if (!Number.isFinite(durationMinutes)) {
     throw new Error("Directions API error");
   }
-  return { outcome: "success", value: { durationMinutes, blockDescription } };
+  return { durationMinutes, blockDescription };
+}
+
+const readLegacyRoute: Reader<
+  { durationMinutes: number; blockDescription: string } | null
+> = async (res) => {
+  const { route } = await readDirections(res);
+  if (!route) return { outcome: "empty", value: null };
+  return { outcome: "success", value: summarizeLeg(route.legs[0]) };
 };
 
-export function createDirectionsHandler(
-  deps: GoogleDeps & { timeoutMs?: number },
-) {
+interface WalkRoute {
+  durationMinutes: number;
+  blockDescription: string;
+  warnings: string[];
+  copyrights: string;
+  polyline: string;
+}
+
+// v2 also forwards the route's warnings and copyrights (Google requires
+// showing them with the route) and keeps the polyline for the token.
+const readWalkRoute: Reader<WalkRoute | null> = async (res) => {
+  const { route } = await readDirections(res);
+  if (!route) return { outcome: "empty", value: null };
+  const { durationMinutes, blockDescription } = summarizeLeg(route.legs[0]);
+  const points = route.overview_polyline?.points;
+  return {
+    outcome: "success",
+    value: {
+      durationMinutes,
+      blockDescription,
+      warnings: Array.isArray(route.warnings)
+        ? route.warnings.filter((w: unknown) =>
+          typeof w === "string" && w.length > 0
+        )
+        : [],
+      copyrights: typeof route.copyrights === "string" ? route.copyrights : "",
+      polyline: typeof points === "string" ? points : "",
+    },
+  };
+};
+
+export interface DirectionsDeps extends GoogleDeps {
+  timeoutMs?: number;
+  // Server-only HMAC secret for v2 route tokens. Missing or short: v2
+  // routes are returned without a token.
+  routeTokenSecret?: string;
+}
+
+export function createDirectionsHandler(deps: DirectionsDeps) {
+  const clock = deps.clock ?? Date.now;
   return async (req: Request) => {
     if (req.method === "OPTIONS") return preflight();
     if (req.method !== "POST") {
@@ -82,8 +124,11 @@ export function createDirectionsHandler(
     }
     if (!checkRateLimit(req, 20)) return rateLimited();
 
-    const { originLat, originLng, destLat, destLng } = await readJson(req) ??
-      {};
+    const body = await readJson(req);
+    // A body naming any version is v2 or nothing: never fall back to v1.
+    if (body && body.version !== undefined) return walkRoute(body, req);
+
+    const { originLat, originLng, destLat, destLng } = body ?? {};
     if (
       originLat == null || originLng == null || destLat == null ||
       destLng == null
@@ -114,6 +159,57 @@ export function createDirectionsHandler(
       google.flush();
     }
   };
+
+  // v2: one walking route (operation walk_route) plus a short-lived signed
+  // token the map tile can draw without a second Directions call.
+  async function walkRoute(body: Record<string, unknown>, req: Request) {
+    if (body.version !== 2) {
+      return jsonError("Unsupported version", 400, "invalid_request");
+    }
+    const { originLat, originLng, destLat, destLng } = body;
+    if (
+      originLat == null || originLng == null || destLat == null ||
+      destLng == null
+    ) {
+      return jsonError(MISSING, 400, "invalid_request");
+    }
+    if (!validLatLng(originLat, originLng) || !validLatLng(destLat, destLng)) {
+      return jsonError("Invalid coordinates", 400, "invalid_request");
+    }
+    if (!deps.googleKey) return jsonError(FAILED, 503, "disabled");
+
+    const endpoints = { originLat, originLng, destLat, destLng } as Endpoints;
+    const google = startGoogle(deps, req);
+    try {
+      const route = await google.call({
+        sku: "directions",
+        operation: "walk_route",
+        url: directionsUrl(endpoints, deps.googleKey),
+        timeoutMs: deps.timeoutMs ?? 8000,
+      }, readWalkRoute);
+      if (!route) return jsonError("No route found", 404, "no_route");
+      const routeToken = await signRouteToken(
+        deps.routeTokenSecret,
+        endpoints,
+        route.polyline,
+        clock(),
+      );
+      return jsonOk({
+        version: 2,
+        durationMinutes: route.durationMinutes,
+        blockDescription: route.blockDescription,
+        warnings: route.warnings,
+        copyrights: route.copyrights,
+        ...(routeToken ? { routeToken } : {}),
+      });
+    } catch (error) {
+      if (error instanceof GoogleDenied) return deniedResponse(error, FAILED);
+      console.error("directions-proxy: upstream failure");
+      return jsonError(FAILED, 502, "upstream_failed");
+    } finally {
+      google.flush();
+    }
+  }
 }
 
 function computeBearing(

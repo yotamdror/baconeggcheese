@@ -1,4 +1,6 @@
 // Test helpers for the Google-backed handlers. No network, env or secrets.
+import { createGuard, type Reservation } from "./googleBudget.ts";
+import type { Operation, Sku } from "./googleMeter.ts";
 
 export interface Call {
   url: string;
@@ -109,3 +111,34 @@ export const METER_KEYS = [
   "sku",
   "status_class",
 ];
+
+export const OBSERVE: Reservation = { allowed: true, mode: "observe" };
+export const DISABLED: Reservation = {
+  allowed: false,
+  code: "disabled",
+  retryAfter: null,
+};
+export const EXHAUSTED: Reservation = {
+  allowed: false,
+  code: "budget_exhausted",
+  retryAfter: 3600,
+};
+
+// A guard over a fake google_reserve that records "sku operation" for
+// every reservation, in order.
+export function guardSpy(
+  answer:
+    | Reservation
+    | ((sku: Sku, operation: Operation) => Reservation) = OBSERVE,
+) {
+  const reservations: string[] = [];
+  const guard = createGuard({
+    reserve: (sku, operation) => {
+      reservations.push(`${sku} ${operation}`);
+      return Promise.resolve(
+        typeof answer === "function" ? answer(sku, operation) : answer,
+      );
+    },
+  });
+  return { guard, reservations };
+}
