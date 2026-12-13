@@ -1,5 +1,9 @@
--- Food art budget: an aggregate meter for paid AI calls (A1). Forward-only.
--- Nothing here enables paid work. Every limit keeps its zero default.
+-- Food art budget: an aggregate meter for paid AI calls (A1), optional monthly
+-- ceilings and a bounded editorial allocation (A2). Forward-only: the queue
+-- functions from 20261213010000_food_art.sql are replaced in place with the
+-- same signatures, grants and response shapes. Nothing here enables paid
+-- work. Every daily limit and the editorial allocation stay at zero; NULL
+-- monthly ceilings mean no monthly ceiling.
 
 -- The rate card that applies to new meter rows. Change it with the prices.
 alter table public.food_art_settings
@@ -118,3 +122,218 @@ cross join lateral (
 ) p
 group by 1, 2, 3;
 revoke all on public.food_art_spend from public, anon, authenticated, service_role;
+
+-- A2. Monthly ceilings (NULL: none) and a separately bounded editorial
+-- allocation for seeding the shared library. Editorial jobs use the same
+-- admission, queue, claim and worker as phone requests and count against the
+-- same global daily and monthly claim limits.
+alter table public.food_art_settings
+  add column art_monthly_limit integer check (art_monthly_limit >= 0),
+  add column resolve_monthly_limit integer check (resolve_monthly_limit >= 0),
+  add column editorial_daily_limit integer not null default 0
+    check (editorial_daily_limit >= 0),
+  add column editorial_monthly_limit integer not null default 0
+    check (editorial_monthly_limit >= 0);
+
+-- Editorial admissions are counted on the global (requester '') row only.
+-- No requester identity is invented for them.
+alter table public.food_art_usage
+  add column editorial integer not null default 0 check (editorial >= 0);
+
+-- Durable UTC month totals. food_art_usage deletes previous days; this does not.
+create table public.food_art_monthly (
+  month date primary key check (month = date_trunc('month', month)::date),
+  art integer not null default 0 check (art >= 0),
+  resolves integer not null default 0 check (resolves >= 0),
+  editorial integer not null default 0 check (editorial >= 0)
+);
+alter table public.food_art_monthly enable row level security;
+revoke all on public.food_art_monthly from public, anon, authenticated, service_role;
+
+create or replace function public.food_resolve_reserve(p_requester text) returns boolean
+language plpgsql security definer set search_path = '' as $$
+declare
+  cfg public.food_art_settings;
+  ts timestamptz;
+  today date;
+  this_month date;
+begin
+  select * into strict cfg from public.food_art_settings where id = 1 for update;
+  ts := clock_timestamp();
+  today := (ts at time zone 'UTC')::date;
+  this_month := date_trunc('month', ts at time zone 'UTC')::date;
+  delete from public.food_art_usage where day < today;
+  if p_requester is null or octet_length(p_requester) not between 1 and 128
+      or cfg.resolve_daily_limit = 0 or cfg.resolve_per_requester = 0
+      or (cfg.resolve_monthly_limit is not null and coalesce(
+            (select resolves from public.food_art_monthly where month = this_month), 0)
+          >= cfg.resolve_monthly_limit)
+      or exists (select from public.food_art_usage where day = today and
+        ((requester = '' and resolves >= cfg.resolve_daily_limit) or
+         (requester = p_requester and resolves >= cfg.resolve_per_requester))) then
+    return false;
+  end if;
+  insert into public.food_art_usage (day, requester, resolves)
+    values (today, '', 1), (today, p_requester, 1)
+    on conflict (day, requester) do update set resolves = food_art_usage.resolves + 1;
+  insert into public.food_art_monthly (month, resolves) values (this_month, 1)
+    on conflict (month) do update set resolves = food_art_monthly.resolves + 1;
+  return true;
+end;
+$$;
+
+-- The single admission path. A phone request names a keyed requester digest;
+-- an editorial request names none and uses the editorial allocation instead.
+-- Queued jobs reserve global capacity, so admission never exceeds what the
+-- daily and monthly claim limits can serve.
+create function public.food_art_admit(p_key text, p_requester text, p_editorial boolean)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  cfg public.food_art_settings;
+  ts timestamptz;
+  today date;
+  this_month date;
+  day_total public.food_art_usage;
+  month_total public.food_art_monthly;
+  queued integer;
+begin
+  if exists (select from public.food_art_jobs where key = p_key) then
+    return public.food_art_status(p_key);
+  end if;
+  select * into strict cfg from public.food_art_settings where id = 1 for update;
+  -- Another requester could have created the job while we waited.
+  if exists (select from public.food_art_jobs where key = p_key) then
+    return public.food_art_status(p_key);
+  end if;
+  ts := clock_timestamp();
+  today := (ts at time zone 'UTC')::date;
+  this_month := date_trunc('month', ts at time zone 'UTC')::date;
+  delete from public.food_art_usage where day < today;
+  select * into day_total from public.food_art_usage where day = today and requester = '';
+  select * into month_total from public.food_art_monthly where month = this_month;
+  select count(*) into queued from public.food_art_jobs where status = 'queued';
+  if coalesce(day_total.art, 0) + queued >= cfg.art_daily_limit
+      or (cfg.art_monthly_limit is not null
+          and coalesce(month_total.art, 0) + queued >= cfg.art_monthly_limit)
+      or (p_editorial and (
+            coalesce(day_total.editorial, 0) >= cfg.editorial_daily_limit
+            or coalesce(month_total.editorial, 0) >= cfg.editorial_monthly_limit))
+      or (not p_editorial and (
+            p_requester is null or octet_length(p_requester) not between 1 and 128
+            or cfg.art_per_requester = 0
+            or exists (select from public.food_art_usage where day = today
+                       and requester = p_requester and art >= cfg.art_per_requester))) then
+    return '{"status":"limited","path":null}'::jsonb;
+  end if;
+  insert into public.food_art_jobs (key) values (p_key);
+  if p_editorial then
+    insert into public.food_art_usage (day, requester, editorial) values (today, '', 1)
+      on conflict (day, requester) do update set editorial = food_art_usage.editorial + 1;
+    insert into public.food_art_monthly (month, editorial) values (this_month, 1)
+      on conflict (month) do update set editorial = food_art_monthly.editorial + 1;
+  else
+    insert into public.food_art_usage (day, requester, art) values (today, p_requester, 1)
+      on conflict (day, requester) do update set art = food_art_usage.art + 1;
+  end if;
+  return public.food_art_status(p_key);
+end;
+$$;
+
+-- Same signature, grants and response shape as before.
+create or replace function public.food_art_request(p_key text, p_requester text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  return public.food_art_admit(p_key, p_requester, false);
+end;
+$$;
+
+-- Seeding only: a reviewed catalog food without an editorial override or a
+-- bundled original. Existing jobs, including terminal failures, are returned
+-- unchanged, so replaying a manifest never duplicates or resurrects work.
+create function public.food_art_request_editorial(p_key text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if p_key is null or p_key in ('bec', 'bagel', 'pizza') or not exists (
+    select from public.food_catalog where key = p_key and artwork is null
+  ) then
+    return '{"status":"ineligible","path":null}'::jsonb;
+  end if;
+  return public.food_art_admit(p_key, null, true);
+end;
+$$;
+
+create or replace function public.food_art_claim() returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  cfg public.food_art_settings;
+  job public.food_art_jobs;
+  ts timestamptz;
+  today date;
+  this_month date;
+begin
+  select * into strict cfg from public.food_art_settings where id = 1 for update;
+  ts := clock_timestamp();
+  today := (ts at time zone 'UTC')::date;
+  this_month := date_trunc('month', ts at time zone 'UTC')::date;
+  delete from public.food_art_usage where day < today;
+  -- A timed-out worker cannot leave a job stuck or resurrect a terminal failure.
+  update public.food_art_jobs
+    set status = case when attempt >= 2 then 'fallback' else 'queued' end,
+        lease = null, lease_until = null, available_at = ts
+    where status = 'processing' and lease_until <= ts;
+  if cfg.art_daily_limit = 0 or exists (
+    select from public.food_art_usage where day = today and requester = ''
+      and art >= cfg.art_daily_limit
+  ) or (cfg.art_monthly_limit is not null and exists (
+    select from public.food_art_monthly where month = this_month
+      and art >= cfg.art_monthly_limit
+  )) then
+    return null;
+  end if;
+  select * into job from public.food_art_jobs
+    where status = 'queued' and available_at <= ts
+    order by available_at, key limit 1 for update skip locked;
+  if not found then return null; end if;
+
+  -- Every claim spends a unit, even after a timeout or a retryable failure.
+  insert into public.food_art_usage (day, requester, art) values (today, '', 1)
+    on conflict (day, requester) do update set art = food_art_usage.art + 1;
+  insert into public.food_art_monthly (month, art) values (this_month, 1)
+    on conflict (month) do update set art = food_art_monthly.art + 1;
+  update public.food_art_jobs
+    set status = 'processing', lease = gen_random_uuid(), lease_until = ts + interval '5 minutes',
+        attempt = attempt + 1, version = cfg.version
+    where key = job.key returning * into job;
+  return jsonb_build_object('key', job.key, 'lease', job.lease, 'attempt', job.attempt,
+                            'prompt', cfg.prompt, 'version', job.version);
+end;
+$$;
+
+-- The Cron dispatch check (scripts/schedule-food-art.sql). Dispatch when an
+-- expired lease needs cleanup, or when work is due and both today's and this
+-- month's claim ceilings have room. Only the Cron owner calls it.
+create function public.food_art_due() returns boolean
+language sql stable set search_path = '' as $$
+  select exists (
+    select from public.food_art_jobs
+    where status = 'processing' and lease_until <= clock_timestamp()
+  ) or (
+    exists (
+      select from public.food_art_jobs
+      where status = 'queued' and available_at <= clock_timestamp()
+    ) and exists (
+      select from public.food_art_settings s
+      left join public.food_art_usage u
+        on u.day = (clock_timestamp() at time zone 'UTC')::date and u.requester = ''
+      left join public.food_art_monthly m
+        on m.month = date_trunc('month', clock_timestamp() at time zone 'UTC')::date
+      where s.id = 1 and s.art_daily_limit > coalesce(u.art, 0)
+        and (s.art_monthly_limit is null or s.art_monthly_limit > coalesce(m.art, 0))
+    )
+  );
+$$;
+
+revoke execute on function public.food_art_admit(text,text,boolean),
+  public.food_art_request_editorial(text), public.food_art_due()
+  from public, anon, authenticated, service_role;
+grant execute on function public.food_art_request_editorial(text) to service_role;
