@@ -13,8 +13,21 @@ final class FakeTransport: HTTPTransport {
     }
 
     private(set) var requests: [URLRequest] = []
+    /// Consumed in order per function name.
     var replies: [String: [Reply]] = [:]
+    /// Used when a function's queue is empty.
+    var defaults: [String: Reply] = [:]
     var fallback = Reply()
+    /// Simulated latency per function. Cancellation during it still counts as a dispatch.
+    var delays: [String: Duration] = [:]
+
+    /// JSON body of the nth request to a function.
+    func body(_ function: String, _ index: Int = 0) -> [String: Any] {
+        let matching = requests.filter { $0.url?.lastPathComponent == function }
+        guard index < matching.count, let data = matching[index].httpBody,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return object
+    }
 
     /// Function names, in order, e.g. ["places-proxy", "directions-proxy"].
     var calls: [String] { requests.compactMap { $0.url?.lastPathComponent } }
@@ -28,10 +41,13 @@ final class FakeTransport: HTTPTransport {
     func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         requests.append(request)
         let function = request.url?.lastPathComponent ?? ""
-        var reply = fallback
+        var reply = defaults[function] ?? fallback
         if var queue = replies[function], !queue.isEmpty {
             reply = queue.removeFirst()
             replies[function] = queue
+        }
+        if let delay = delays[function] {
+            do { try await Task.sleep(for: delay) } catch { throw URLError(.cancelled) }
         }
         if let error = reply.error { throw error }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status,
