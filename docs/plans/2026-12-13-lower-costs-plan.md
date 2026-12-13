@@ -41,6 +41,9 @@ is enabled, nothing merges to `main`.
 
 ## Contracts shared by server and iPhone
 
+New iPhone builds send the header `x-bec-client: 2` on every request (metering bucket `v2`;
+anything else is `legacy`).
+
 Errors from every Google-backed function keep the legacy `{"error": "..."}` string and add a
 stable `code`:
 
@@ -74,6 +77,8 @@ only. Invalid/expired token or wrong endpoints: 400 before any spend. Previews s
 Text Search Pro). `POST {action: "details", placeId}` → `{place: Place}` where `Place` decodes as the
 iPhone `Place` (`id, displayName{text}, formattedAddress, location, currentOpeningHours{openNow},
 regularOpeningHours{openNow}, hoursLabel, attributions`) plus `hoursKnown: Bool` (false when neither
-current nor regular hours exist). One Place Details Enterprise call.
+current nor regular hours exist). One Place Details Enterprise call. Optional `refresh: true` (saved IDs
+older than 12 months) first runs one free IDs-only Details call; the returned `place.id` may differ and
+the phone replaces its saved ID. A missing or invalid ID returns 404 `not_found`.
 
 **Google Maps link** (phone only, no API key): `https://www.google.com/maps/dir/?api=1&travelmode=walking&destination=<lat,lng or name>&destination_place_id=<id>`, plus `origin=lat,lng` for a manual origin.
