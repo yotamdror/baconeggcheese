@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { Service } from "../_shared/foodCatalog.ts";
+import type { UsageReport } from "../_shared/foodUsage.ts";
 import { generateArtwork, NonRetryableError } from "./art.ts";
 
 const refs = ["dumplings-loose.png", "bagel.png", "bec.png", "pizza.png"];
@@ -18,7 +19,17 @@ type Job = {
   version: number;
   prompt: string;
   attempt: number;
+  // Reviewed catalog subject. NULL or absent (older database): use the key.
+  subject?: string | null;
 };
+
+// The drawing subject comes from the canonical catalog row, never from an
+// alias or the request. The same subject drives the edit and the review.
+function subject(job: Job) {
+  return typeof job.subject === "string" && job.subject
+    ? job.subject
+    : job.key.replaceAll("-", " ");
+}
 
 function authorized(req: Request, secret: string) {
   if (secret.length < 32) return false;
@@ -54,24 +65,35 @@ export function createWorker(
         const references = await Promise.all(
           refs.map((name) => db.reference(name)),
         );
-        const bytes = await generate({
-          dish: job.key.replaceAll("-", " "),
-          prompt: job.prompt,
-          references,
-          apiKey,
-          imageModel,
-          reviewModel,
-          signal: deadline,
-        });
+        const usage: UsageReport[] = [];
+        let bytes: Uint8Array;
+        try {
+          bytes = await generate({
+            dish: subject(job),
+            prompt: job.prompt,
+            promptVersion: job.version,
+            references,
+            apiKey,
+            imageModel,
+            reviewModel,
+            signal: deadline,
+            onUsage: (report) => usage.push(report),
+          });
+        } finally {
+          // Record before upload or finish can fail. Best effort, never retried.
+          await Promise.all(usage.map((report) => db.recordUsage(report)));
+        }
         const target = "v" + job.version + "/" + job.key + "/" + job.lease +
           ".png";
         await db.upload(target, bytes);
         path = target;
       } catch (error) {
         retry = !(error instanceof NonRetryableError);
+        // Terminal messages are fixed strings with an allowlisted provider code.
         console.warn("Artwork unavailable", {
           attempt: job.attempt,
           retry: retry && job.attempt < 2,
+          reason: retry ? "transient" : (error as Error).message,
         });
       }
       // Do not retry payment in this invocation if the final database response

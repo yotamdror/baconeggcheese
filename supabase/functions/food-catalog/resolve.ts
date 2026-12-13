@@ -1,4 +1,18 @@
+import {
+  type Outcome,
+  providerFailure,
+  responsesUsage,
+  type TokenUsage,
+  type UsageReport,
+} from "../_shared/foodUsage.ts";
+
 export type Food = { key: string; label: string; search: string };
+
+// Bump when the instructions or schema change so the meter can compare them.
+export const CLASSIFY_PROMPT_VERSION = 1;
+// The reply is at most ~60 tokens of JSON. Reasoning tokens, if the chosen
+// model produces any, count against this too. A truncated reply is an error.
+export const CLASSIFY_MAX_OUTPUT_TOKENS = 256;
 
 export function validKey(key: unknown): key is string {
   return typeof key === "string" && key.length <= 64 &&
@@ -73,14 +87,19 @@ type Options = {
   model: string;
   signal: AbortSignal;
   fetcher?: typeof fetch;
+  // Called once per provider call, before the reply is validated.
+  onUsage?: (report: UsageReport) => void;
 };
 
 // Called only on an alias miss after a database-backed request reservation.
 export async function resolveFood(
-  { name, apiKey, model, signal, fetcher = fetch }: Options,
+  { name, apiKey, model, signal, fetcher = fetch, onUsage }: Options,
 ): Promise<Food | null> {
   const input = normalizeName(name);
   if (!input) return null;
+  // A call that never answers may still be billed: count it with no usage.
+  let outcome: Outcome = "transient";
+  let usage: TokenUsage | null = null;
   try {
     const response = await fetcher("https://api.openai.com/v1/responses", {
       method: "POST",
@@ -93,26 +112,53 @@ export async function resolveFood(
         store: false,
         instructions,
         input,
+        max_output_tokens: CLASSIFY_MAX_OUTPUT_TOKENS,
         text: {
           format: { type: "json_schema", name: "food", strict: true, schema },
         },
       }),
       signal,
     });
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      outcome = (await providerFailure(response)).terminal
+        ? "terminal"
+        : "transient";
+      throw new Error();
+    }
+    outcome = "invalid";
     const result = await response.json();
+    usage = responsesUsage(result?.usage, "text");
+    // Truncation (max_output_tokens) and other partial replies never register.
+    if (result.status === "incomplete") outcome = "incomplete";
     if (result.status !== "completed") throw new Error();
     const message = result.output.find((item: { type: string }) =>
       item.type === "message"
     );
     const [part] = message.content;
-    if (part.type === "refusal") return null;
+    if (part.type === "refusal") {
+      outcome = "rejected";
+      return null;
+    }
     if (part.type !== "output_text" || typeof part.text !== "string") {
       throw new Error();
     }
-    return parseFood(part.text);
+    const food = parseFood(part.text);
+    outcome = food ? "ok" : "rejected";
+    return food;
   } catch {
     // Never pass user input, vendor responses or credentials through errors.
     throw new Error("Food resolution unavailable");
+  } finally {
+    try {
+      onUsage?.({
+        operation: "classify",
+        model,
+        promptVersion: CLASSIFY_PROMPT_VERSION,
+        outcome,
+        usage,
+      });
+    } catch {
+      // Accounting never changes the classification result.
+    }
   }
 }

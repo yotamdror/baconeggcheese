@@ -1,17 +1,29 @@
 import { Buffer } from "node:buffer";
 import { PNG } from "npm:pngjs@7.0.0";
+import {
+  imagesUsage,
+  type Outcome,
+  providerFailure,
+  responsesUsage,
+  type TokenUsage,
+  type UsageReport,
+} from "../_shared/foodUsage.ts";
 
 export class NonRetryableError extends Error {}
 
 interface ArtworkOptions {
   dish: string;
   prompt: string;
+  // The settings prompt version this claim was issued with. Meter only.
+  promptVersion: number;
   references: Uint8Array[];
   apiKey: string;
   imageModel: string;
   reviewModel: string;
   signal: AbortSignal;
   fetcher?: typeof fetch;
+  // Called once per provider call, before the reply is validated.
+  onUsage?: (report: UsageReport) => void;
 }
 
 const MAX_PNG = 6 * 1024 * 1024;
@@ -57,34 +69,67 @@ function editForm(opts: ArtworkOptions): FormData {
   return form;
 }
 
+type Stage = { outcome: Outcome };
+
 // One call per stage. Only the database queue is allowed to retry a paid job.
-async function post<T>(
+// Usage is read from the reply before any validation and reported exactly
+// once, whatever happens next. Error bodies are reduced to a known code.
+async function call<T>(
   opts: ArtworkOptions,
-  endpoint: "images/edits" | "responses",
+  operation: "edit" | "review",
   body: FormData | string,
+  // deno-lint-ignore no-explicit-any
+  check: (reply: any, stage: Stage) => T,
 ): Promise<T> {
-  const headers = new Headers({ Authorization: `Bearer ${opts.apiKey}` });
-  if (typeof body === "string") headers.set("Content-Type", "application/json");
-  const res = await (opts.fetcher ?? fetch)(
-    `https://api.openai.com/v1/${endpoint}`,
-    {
-      method: "POST",
-      headers,
-      body,
-      signal: opts.signal,
-      redirect: "error",
-    },
-  );
-  if (!res.ok) {
-    await res.body?.cancel();
-    if (res.status < 500 && ![408, 409, 429].includes(res.status)) {
-      throw new NonRetryableError(
-        `Artwork API rejected ${endpoint} (${res.status})`,
-      );
+  const endpoint = operation === "edit" ? "images/edits" : "responses";
+  const stage: Stage = { outcome: "transient" };
+  let usage: TokenUsage | null = null;
+  try {
+    const headers = new Headers({ Authorization: `Bearer ${opts.apiKey}` });
+    if (typeof body === "string") {
+      headers.set("Content-Type", "application/json");
     }
-    throw new Error("Artwork API unavailable");
+    const res = await (opts.fetcher ?? fetch)(
+      `https://api.openai.com/v1/${endpoint}`,
+      {
+        method: "POST",
+        headers,
+        body,
+        signal: opts.signal,
+        redirect: "error",
+      },
+    );
+    if (!res.ok) {
+      const failure = await providerFailure(res);
+      if (failure.terminal) {
+        stage.outcome = "terminal";
+        throw new NonRetryableError(
+          `Artwork API rejected ${endpoint} (${failure.status} ${failure.code})`,
+        );
+      }
+      throw new Error("Artwork API unavailable");
+    }
+    stage.outcome = "invalid";
+    const reply = await res.json();
+    usage = operation === "edit"
+      ? imagesUsage(reply?.usage)
+      : responsesUsage(reply?.usage, "mixed");
+    const value = check(reply, stage);
+    stage.outcome = "ok";
+    return value;
+  } finally {
+    try {
+      opts.onUsage?.({
+        operation,
+        model: operation === "edit" ? opts.imageModel : opts.reviewModel,
+        promptVersion: opts.promptVersion,
+        outcome: stage.outcome,
+        usage,
+      });
+    } catch {
+      // Accounting never changes the job result or triggers another call.
+    }
   }
-  return res.json();
 }
 
 function verifyPng(encoded: string): Uint8Array {
@@ -129,15 +174,15 @@ interface ReviewResponse {
   output: { type: string; content: { type: string; text: string }[] }[];
 }
 
-async function review(opts: ArtworkOptions, encoded: string) {
+function review(opts: ArtworkOptions, encoded: string) {
   const picture = (data: string) => ({
     type: "input_image",
     detail: "low",
     image_url: `data:image/png;base64,${data}`,
   });
-  const verdict = await post<ReviewResponse>(
+  return call(
     opts,
-    "responses",
+    "review",
     JSON.stringify({
       model: opts.reviewModel,
       store: false,
@@ -174,21 +219,30 @@ async function review(opts: ArtworkOptions, encoded: string) {
         },
       },
     }),
+    (verdict: ReviewResponse, stage) => {
+      const messages = verdict.output.filter((item) => item.type === "message");
+      const part = messages[0]?.content[0];
+      if (
+        verdict.status !== "completed" || messages.length !== 1 ||
+        messages[0].content.length !== 1 || part?.type !== "output_text"
+      ) {
+        if (verdict.status === "incomplete") stage.outcome = "incomplete";
+        else if (part?.type === "refusal") stage.outcome = "rejected";
+        throw new NonRetryableError("Artwork review not approved");
+      }
+      const result = JSON.parse(part.text);
+      stage.outcome = "rejected";
+      if (result?.safe !== true) {
+        throw new NonRetryableError("Artwork rejected");
+      }
+      if (
+        Object.keys(result).length !== checks.length ||
+        !checks.every((key) => result[key] === true)
+      ) {
+        throw new Error("Artwork failed visual review");
+      }
+    },
   );
-  const messages = verdict.output.filter((item) => item.type === "message");
-  const part = messages[0]?.content[0];
-  if (
-    verdict.status !== "completed" || messages.length !== 1 ||
-    messages[0].content.length !== 1 || part?.type !== "output_text"
-  ) throw new NonRetryableError("Artwork review not approved");
-  const result = JSON.parse(part.text);
-  if (result?.safe !== true) throw new NonRetryableError("Artwork rejected");
-  if (
-    Object.keys(result).length !== checks.length ||
-    !checks.every((key) => result[key] === true)
-  ) {
-    throw new Error("Artwork failed visual review");
-  }
 }
 
 /** Only a valid PNG with explicit visual approval may enter shared storage. */
@@ -197,14 +251,16 @@ export async function generateArtwork(
 ): Promise<Uint8Array> {
   try {
     opts.signal.throwIfAborted();
-    const result = await post<{ data: { b64_json: string }[] }>(
+    const { encoded, png } = await call(
       opts,
-      "images/edits",
+      "edit",
       editForm(opts),
+      (result: { data: { b64_json: string }[] }) => {
+        if (result.data.length !== 1) throw new Error("Unexpected image count");
+        const encoded = result.data[0].b64_json;
+        return { encoded, png: verifyPng(encoded) };
+      },
     );
-    if (result.data.length !== 1) throw new Error("Unexpected image count");
-    const encoded = result.data[0].b64_json;
-    const png = verifyPng(encoded);
     opts.signal.throwIfAborted();
     await review(opts, encoded);
     opts.signal.throwIfAborted();

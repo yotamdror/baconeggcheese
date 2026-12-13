@@ -1,7 +1,8 @@
 -- Opt in after deploying the worker and seeding Storage. Run as the privileged
 -- cron owner in Supabase. Vault must contain food_project_url (an HTTPS origin
 -- without a trailing slash) and food_worker_secret (the worker's shared secret).
--- Re-running as the same owner updates the named job. To stop dispatch:
+-- Re-running as the same owner updates the named job; re-run it after
+-- applying 20261213040000_food_art_budget.sql. To stop dispatch:
 -- select cron.unschedule('bec-food-art');
 create extension if not exists pg_cron;
 create extension if not exists pg_net with schema extensions;
@@ -13,21 +14,9 @@ select cron.schedule('bec-food-art', '* * * * *', $command$
     worker_secret text;
   begin
     -- A claim also reconciles expired leases, including the final failed
-    -- attempt. Allow that cleanup even after today's generation cap is reached.
-    if not exists (
-      select from public.food_art_jobs
-      where status = 'processing' and lease_until <= now()
-    ) and not (
-      exists (
-        select from public.food_art_jobs
-        where status = 'queued' and available_at <= now()
-      ) and exists (
-        select from public.food_art_settings s
-        left join public.food_art_usage u
-          on u.day = (now() at time zone 'UTC')::date and u.requester = ''
-        where s.id = 1 and s.art_daily_limit > coalesce(u.art, 0)
-      )
-    ) then
+    -- attempt. Allow that cleanup even after today's or this month's
+    -- generation ceiling is reached (20261213040000_food_art_budget.sql).
+    if not public.food_art_due() then
       return;
     end if;
 

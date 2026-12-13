@@ -33,7 +33,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"${RUN_AS[@]}" "$BIN/initdb" -D "$DATA" -U postgres --auth=trust >/dev/null
+# UTF8 like a Supabase database, so char_length, normalize() and regex
+# classes treat accented names as production does. Override the locale with
+# PG_TEST_LOCALE where C.UTF-8 is missing (for example en_US.UTF-8).
+"${RUN_AS[@]}" "$BIN/initdb" -D "$DATA" -U postgres --auth=trust -E UTF8 \
+  --locale="${PG_TEST_LOCALE:-C.UTF-8}" >/dev/null
 "${RUN_AS[@]}" "$BIN/pg_ctl" -D "$DATA" -l "$DATA/log" \
   -o "-p $PORT -k $DATA -c listen_addresses=''" -w start >/dev/null
 URL="postgresql://postgres@/postgres?host=$DATA&port=$PORT"

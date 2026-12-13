@@ -153,3 +153,169 @@ Deno.test("queue errors, bad paths and image limits preserve search", async () =
     });
   }
 });
+
+Deno.test("classifier usage is recorded without names or addresses; a meter failure cannot fail the add", async () => {
+  for (const meterUp of [true, false]) {
+    const calls: string[] = [];
+    let recorded: Record<string, unknown> | undefined;
+    const db = stub((path, args) => {
+      calls.push(path);
+      switch (path) {
+        case "food_by_name":
+          return null;
+        case "food_resolve_reserve":
+          return true;
+        case "food_usage_record":
+          if (!meterUp) throw new Error("meter down");
+          recorded = args;
+          return true;
+        case "food_register":
+          return ramen;
+        case "food_art_request":
+          return { status: "limited", path: null };
+      }
+      throw new Error("unexpected call");
+    });
+    let resolves = 0;
+    const handler = createCatalogHandler({
+      ...config,
+      db,
+      resolve: ({ onUsage }) => {
+        resolves++;
+        onUsage?.({
+          operation: "classify",
+          model: "test",
+          promptVersion: 1,
+          outcome: "ok",
+          usage: {
+            inputText: 400,
+            inputImage: 0,
+            inputUnsplit: 0,
+            cachedInput: 0,
+            outputText: 30,
+            outputImage: 0,
+            reasoning: 0,
+          },
+        });
+        return Promise.resolve(ramen);
+      },
+    });
+    const result = await handler(req({ name: "ramen noodles" }));
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).key, "ramen");
+    assert.equal(resolves, 1);
+    assert.deepEqual(calls, [
+      "food_by_name",
+      "food_resolve_reserve",
+      "food_usage_record",
+      "food_register",
+      "food_art_request",
+    ]);
+    if (meterUp) {
+      assert.deepEqual(recorded, {
+        p_operation: "classify",
+        p_model: "test",
+        p_prompt_version: 1,
+        p_outcome: "ok",
+        p_input_text: 400,
+        p_input_image: 0,
+        p_input_unsplit: 0,
+        p_cached_input: 0,
+        p_output_text: 30,
+        p_output_image: 0,
+        p_reasoning: 0,
+      });
+      assert(!/ramen|192\.0\.2\.1/.test(JSON.stringify(recorded)));
+    }
+  }
+});
+
+Deno.test("a failed classification is still metered before the 503", async () => {
+  const calls: string[] = [];
+  const db = stub((path, args) => {
+    calls.push(path);
+    if (path === "food_by_name") return null;
+    if (path === "food_resolve_reserve") return true;
+    if (path === "food_usage_record") {
+      assert.equal(args.p_outcome, "incomplete");
+      return true;
+    }
+    throw new Error("unexpected call");
+  });
+  const handler = createCatalogHandler({
+    ...config,
+    db,
+    resolve: ({ onUsage }) => {
+      onUsage?.({
+        operation: "classify",
+        model: "test",
+        promptVersion: 1,
+        outcome: "incomplete",
+        usage: null,
+      });
+      return Promise.reject(new Error("Food resolution unavailable"));
+    },
+  });
+  assert.equal((await handler(req({ name: "ramen" }))).status, 503);
+  assert.deepEqual(calls, [
+    "food_by_name",
+    "food_resolve_reserve",
+    "food_usage_record",
+  ]);
+});
+
+Deno.test("adding Thai with an editorial drawing needs no new client, classifier or generation", async () => {
+  // The catalog row as migration 20261213050000 adds it, plus a reviewed
+  // override set in staging through the existing artwork field.
+  const thai = {
+    key: "thai",
+    label: "Thai",
+    search: "Thai restaurant",
+    artwork: "v1/thai/approved.png",
+    art_subject: "pad thai",
+  };
+  for (const name of ["Thai", "thai food", " THAI "]) {
+    const calls: string[] = [];
+    const db = stub((path, args) => {
+      calls.push(path);
+      assert.equal(path, "food_by_name");
+      assert.equal(args.p_name, name.trim().toLowerCase());
+      return thai;
+    });
+    let classifications = 0;
+    const handler = createCatalogHandler({
+      ...config,
+      db,
+      resolve: () => {
+        classifications++;
+        return Promise.resolve(null);
+      },
+    });
+    const response = await handler(req({ name }));
+    assert.equal(response.status, 200);
+    // The unchanged v1 page shape: the phone saves key and label, searches by
+    // key through places-proxy and loads the image URL.
+    assert.deepEqual(await response.json(), {
+      key: "thai",
+      label: "Thai",
+      artStatus: "ready",
+      imageURL: origin +
+        "/storage/v1/object/public/food-art/v1/thai/approved.png",
+    });
+    assert.equal(classifications, 0);
+    // One catalog read. No food_art_request, so no queue or generation work;
+    // the subject and search term never leave the server.
+    assert.deepEqual(calls, ["food_by_name"]);
+  }
+  // A second phone polling by key reads the same drawing, still read-only.
+  const calls: string[] = [];
+  const db = stub((path) => {
+    calls.push(path);
+    return path === "food_catalog" ? [thai] : null;
+  });
+  const page = await createCatalogHandler({ ...config, db })(
+    req({ key: "thai" }),
+  );
+  assert.equal((await page.json()).artStatus, "ready");
+  assert.deepEqual(calls, ["food_catalog"]);
+});
