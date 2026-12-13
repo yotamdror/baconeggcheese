@@ -68,9 +68,11 @@ struct ContentView: View {
                     hasSeenAbout = true
                     locationManager.requestPermission()
                 })
-            } else if let manualOrigin {
+            } else if let origin = activeOrigin {
+                // One call site for typed and device origins, so switching between
+                // them keeps MainView, its food menu and the chosen page.
                 // A typed place has no device heading or compass.
-                mainView(for: .manual(manualOrigin, generation: originGeneration << 32), heading: nil)
+                mainView(for: origin, heading: origin.isManual ? nil : locationManager.heading)
             } else {
                 switch locationManager.authorizationStatus {
                 case .notDetermined:
@@ -81,12 +83,7 @@ struct ContentView: View {
                 case .denied, .restricted:
                     noLocationView
                 default:
-                    if let loc = locationManager.location {
-                        mainView(for: .device(loc, generation: originGeneration << 32 | locationManager.fixGeneration),
-                                 heading: locationManager.heading)
-                    } else {
-                        GPSWaitingView(onEnterManually: { showManualEntry = true })
-                    }
+                    GPSWaitingView(onEnterManually: { showManualEntry = true })
                 }
             }
         }
@@ -110,6 +107,20 @@ struct ContentView: View {
             Button("Keep this place", role: .cancel) {}
         } message: {
             Text("Turn on location for BEC in Settings, or keep searching near the place you picked.")
+        }
+    }
+
+    /// A typed place wins. Otherwise a device fix, once location is allowed.
+    private var activeOrigin: Origin? {
+        if let manualOrigin {
+            return Origin.manual(manualOrigin, generation: originGeneration << 32)
+        }
+        switch locationManager.authorizationStatus {
+        case .notDetermined, .denied, .restricted:
+            return nil
+        default:
+            guard let loc = locationManager.location else { return nil }
+            return Origin.device(loc, generation: originGeneration << 32 | locationManager.fixGeneration)
         }
     }
 
