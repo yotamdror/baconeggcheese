@@ -16,3 +16,6 @@ supabase/.temp/
 
 # macOS
 .DS_Store
+
+# Food art drafts (reviewed, then published to Storage; never committed)
+art-drafts/

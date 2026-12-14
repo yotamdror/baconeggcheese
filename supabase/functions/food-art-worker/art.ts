@@ -136,28 +136,44 @@ function verifyPng(encoded: string): Uint8Array {
   if (typeof encoded !== "string" || encoded.length > MAX_PNG * 4 / 3) {
     throw new Error("Invalid artwork response");
   }
-  const png = Buffer.from(encoded, "base64");
+  return checkArtworkPng(Buffer.from(encoded, "base64"), [SIZE]);
+}
+
+/**
+ * The published-artwork rules, shared by the worker and the editorial publish
+ * script: a square non-interlaced 8-bit RGBA PNG of an allowed size, opaque
+ * pixels never on the outer edge, at least 8% solid and 10% clear.
+ */
+export function checkArtworkPng(
+  bytes: Uint8Array,
+  sizes: readonly number[] = [SIZE],
+): Uint8Array {
+  const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // Check the fixed size before inflating. Require a non-interlaced 8-bit RGBA PNG.
   if (
-    png.length < 45 || !png.subarray(0, SIGNATURE.length).equals(SIGNATURE) ||
-    png.readUInt32BE(16) !== SIZE || png.readUInt32BE(20) !== SIZE ||
+    png.length < 45 || png.length > MAX_PNG ||
+    !png.subarray(0, SIGNATURE.length).equals(SIGNATURE)
+  ) throw new Error("Invalid artwork dimensions or format");
+  const size = png.readUInt32BE(16);
+  if (
+    !sizes.includes(size) || png.readUInt32BE(20) !== size ||
     png[24] !== 8 || png[25] !== 6 || png[28] !== 0
   ) throw new Error("Invalid artwork dimensions or format");
   const { data } = PNG.sync.read(png, { checkCRC: true });
   let solid = 0, clear = 0;
-  for (let i = 0; i < SIZE * SIZE; i++) {
+  for (let i = 0; i < size * size; i++) {
     const alpha = data[i * 4 + 3];
     if (alpha < 8) clear++;
     if (alpha < 128) continue;
     solid++;
     if (
-      i < SIZE || i >= SIZE * (SIZE - 1) || i % SIZE === 0 ||
-      i % SIZE === SIZE - 1
+      i < size || i >= size * (size - 1) || i % size === 0 ||
+      i % size === size - 1
     ) {
       throw new Error("Cropped artwork");
     }
   }
-  if (solid < SIZE * SIZE * 0.08 || clear < SIZE * SIZE * 0.1) {
+  if (solid < size * size * 0.08 || clear < size * size * 0.1) {
     throw new Error("Empty artwork or missing transparency");
   }
   return png;
